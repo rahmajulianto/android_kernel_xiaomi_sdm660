@@ -1,0 +1,1618 @@
+#include <linux/kernel.h>
+#include <linux/version.h>
+#include <linux/module.h>
+#include <linux/init.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
+#include <linux/uaccess.h>
+#include <linux/spinlock.h>
+#include <linux/slab.h>
+#include <linux/string.h>
+#include <linux/cred.h>
+#include <linux/uidgid.h>
+#include <linux/fs.h>
+#include <linux/fcntl.h>
+#include <linux/dcache.h>
+#include <linux/file.h>
+#include <linux/vmalloc.h>
+#include <linux/shmem_fs.h>
+#include <linux/statfs.h>
+#include <linux/math64.h>
+#include <linux/rom_stealth.h>
+
+#define MAX_STEALTH_UIDS 128
+#define MAX_HIDDEN_PKGS 256
+#define MAX_HIDE_ENROLLED 128
+
+#define RS_PRCTL_SET_HIDE_DEV       1
+#define RS_PRCTL_SET_HIDE_APPLIST   2
+#define RS_PRCTL_SET_HIDDEN_PKGS    3
+#define RS_PRCTL_SET_ISO_STORAGE    4
+#define RS_PRCTL_SET_STRICT_APPLIST 5
+
+#define RS_PROP_AREA_MAGIC        0x504f5250U
+#define RS_PROP_AREA_VERSION      0xfc6ed0abU
+#define RS_PROP_VALUE_MAX         92U
+#define RS_PROP_LONG_FLAG         (1U << 16)
+#define RS_PROP_AREA_HDR_SZ       128U
+#define RS_PROP_BT_SZ             20U
+#define RS_PROP_INFO_SZ           96U
+
+struct stealth_uid_entry {
+	bool used;
+	u32 uid;
+	char hw[96];
+	char soc_serial[32];
+	char boot_id[48];
+	u64 uptime_off;
+	u32 ram_mb;
+	char sprop_path[128];
+	u32 storage_gb;
+};
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
+#define rs_strcopy(dst, src, len) strscpy((dst), (src), (len))
+#else
+#define rs_strcopy(dst, src, len) strlcpy((dst), (src), (len))
+#endif
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
+#define RS_D_ALIAS d_alias
+#else
+#define RS_D_ALIAS d_u.d_alias
+#endif
+
+static DEFINE_SPINLOCK(stealth_lock);
+static struct stealth_uid_entry g_uid_map[MAX_STEALTH_UIDS];
+static u32 g_hide_dev_uids[MAX_HIDE_ENROLLED];
+static int g_hide_dev_cnt = 0;
+static u32 g_hide_al_uids[MAX_HIDE_ENROLLED];
+static int g_hide_al_cnt = 0;
+static u32 g_strict_al_uids[MAX_HIDE_ENROLLED];
+static int g_strict_al_cnt = 0;
+static u32 g_iso_storage_uids[MAX_HIDE_ENROLLED];
+static int g_iso_storage_cnt = 0;
+static u32 g_hidden_appids[MAX_HIDDEN_PKGS];
+static int g_hidden_appid_cnt = 0;
+
+static u32 cur_uid(void)
+{
+	return from_kuid(&init_user_ns, current_uid());
+}
+
+static u32 cur_appid(void)
+{
+	return cur_uid() % 100000U;
+}
+
+static bool uid_in_list(u32 uid, const u32 *arr, int cnt)
+{
+	int i;
+	for (i = 0; i < cnt; i++) {
+		if (arr[i] == uid)
+			return true;
+	}
+	return false;
+}
+
+bool rom_stealth_is_hide_dev_current(void)
+{
+	u32 uid = cur_uid();
+	unsigned long flags;
+	bool res;
+	if (cur_appid() < 10000U)
+		return false;
+	spin_lock_irqsave(&stealth_lock, flags);
+	res = uid_in_list(uid, g_hide_dev_uids, g_hide_dev_cnt);
+	spin_unlock_irqrestore(&stealth_lock, flags);
+	return res;
+}
+
+bool rom_stealth_is_hide_applist_current(void)
+{
+	u32 uid = cur_uid();
+	unsigned long flags;
+	bool res;
+	if (cur_appid() < 10000U)
+		return false;
+	spin_lock_irqsave(&stealth_lock, flags);
+	res = uid_in_list(uid, g_hide_al_uids, g_hide_al_cnt);
+	spin_unlock_irqrestore(&stealth_lock, flags);
+	return res;
+}
+
+bool rom_stealth_is_strict_applist_current(void)
+{
+	u32 uid = cur_uid();
+	unsigned long flags;
+	bool res;
+	if (cur_appid() < 10000U)
+		return false;
+	spin_lock_irqsave(&stealth_lock, flags);
+	res = uid_in_list(uid, g_strict_al_uids, g_strict_al_cnt);
+	spin_unlock_irqrestore(&stealth_lock, flags);
+	return res;
+}
+
+bool rom_stealth_is_iso_storage_current(void)
+{
+	u32 uid = cur_uid();
+	unsigned long flags;
+	bool res;
+	if (cur_appid() < 10000U)
+		return false;
+	spin_lock_irqsave(&stealth_lock, flags);
+	res = uid_in_list(uid, g_iso_storage_uids, g_iso_storage_cnt);
+	spin_unlock_irqrestore(&stealth_lock, flags);
+	return res;
+}
+
+bool rom_stealth_is_hidden_pkg_appid(u32 appid)
+{
+	unsigned long flags;
+	bool res;
+	if (appid < 10000)
+		return false;
+	spin_lock_irqsave(&stealth_lock, flags);
+	res = uid_in_list(appid, g_hidden_appids, g_hidden_appid_cnt);
+	spin_unlock_irqrestore(&stealth_lock, flags);
+	return res;
+}
+
+long rom_stealth_dev_prctl(unsigned long cmd, unsigned long arg)
+{
+	unsigned long flags;
+	int i;
+
+	if (cmd == RS_PRCTL_SET_HIDE_DEV || cmd == RS_PRCTL_SET_HIDE_APPLIST ||
+	    cmd == RS_PRCTL_SET_ISO_STORAGE || cmd == RS_PRCTL_SET_STRICT_APPLIST) {
+		u32 tmp[MAX_HIDE_ENROLLED];
+		u32 cnt = (u32)(arg & 0xFFFFU);
+		void __user *uptr = (void __user *)(arg >> 16);
+		if (cnt > MAX_HIDE_ENROLLED)
+			return -EINVAL;
+		if (cnt > 0 && uptr && copy_from_user(tmp, uptr, cnt * sizeof(u32)))
+			return -EFAULT;
+		spin_lock_irqsave(&stealth_lock, flags);
+		if (cmd == RS_PRCTL_SET_HIDE_DEV) {
+			for (i = 0; i < (int)cnt; i++) g_hide_dev_uids[i] = tmp[i];
+			g_hide_dev_cnt = (int)cnt;
+		} else if (cmd == RS_PRCTL_SET_HIDE_APPLIST) {
+			for (i = 0; i < (int)cnt; i++) g_hide_al_uids[i] = tmp[i];
+			g_hide_al_cnt = (int)cnt;
+		} else if (cmd == RS_PRCTL_SET_STRICT_APPLIST) {
+			for (i = 0; i < (int)cnt; i++) g_strict_al_uids[i] = tmp[i];
+			g_strict_al_cnt = (int)cnt;
+		} else {
+			for (i = 0; i < (int)cnt; i++) g_iso_storage_uids[i] = tmp[i];
+			g_iso_storage_cnt = (int)cnt;
+		}
+		spin_unlock_irqrestore(&stealth_lock, flags);
+		return 0;
+	} else if (cmd == RS_PRCTL_SET_HIDDEN_PKGS) {
+		u32 tmp[MAX_HIDDEN_PKGS];
+		u32 cnt = (u32)(arg & 0xFFFFU);
+		void __user *uptr = (void __user *)(arg >> 16);
+		if (cnt > MAX_HIDDEN_PKGS)
+			return -EINVAL;
+		if (cnt > 0 && uptr && copy_from_user(tmp, uptr, cnt * sizeof(u32)))
+			return -EFAULT;
+		spin_lock_irqsave(&stealth_lock, flags);
+		for (i = 0; i < (int)cnt; i++) g_hidden_appids[i] = tmp[i];
+		g_hidden_appid_cnt = (int)cnt;
+		spin_unlock_irqrestore(&stealth_lock, flags);
+		return 0;
+	}
+	return -EINVAL;
+}
+
+static const char * const rs_hidden_sdcard_dirs[] = {
+	"MT2", "TWRP", "Fox", "OrangeFox", "KernelSU", "Magisk",
+	"LSPosed", "BakaSU", "SukiSU", "APatch", "LuckyPatcher",
+	"SwiftBackup", "TitaniumBackup",
+};
+
+static bool rs_is_storage_root_parent(const struct dentry *parent, const struct super_block *sb)
+{
+	if (!parent)
+		return false;
+	if (sb && parent == sb->s_root)
+		return true;
+	if (parent->d_name.len == 1 && parent->d_name.name[0] == '0')
+		return true;
+	if (strcmp(parent->d_name.name, "legacy") == 0 ||
+	    strcmp(parent->d_name.name, "emulated") == 0 ||
+	    strcmp(parent->d_name.name, "primary") == 0)
+		return true;
+	return false;
+}
+
+static bool rs_is_hidden_sdcard_dir_inode(struct inode *inode)
+{
+	struct dentry *d;
+	bool hit = false;
+	size_t i;
+
+	if (!S_ISDIR(inode->i_mode))
+		return false;
+
+	spin_lock(&inode->i_lock);
+	hlist_for_each_entry(d, &inode->i_dentry, RS_D_ALIAS) {
+		if (d->d_name.len < 3 || d->d_name.len > 15)
+			continue;
+		for (i = 0; i < ARRAY_SIZE(rs_hidden_sdcard_dirs); i++) {
+			if (strcmp(d->d_name.name, rs_hidden_sdcard_dirs[i]) == 0 &&
+			    rs_is_storage_root_parent(d->d_parent, d->d_sb)) {
+				hit = true;
+				break;
+			}
+		}
+		if (hit)
+			break;
+	}
+	spin_unlock(&inode->i_lock);
+	return hit;
+}
+
+bool rom_stealth_is_hidden_app_inode(struct inode *inode)
+{
+	u32 ino_appid;
+	bool hide_al;
+	bool strict_al;
+	if (!inode || cur_appid() < 10000U)
+		return false;
+	hide_al = rom_stealth_is_hide_applist_current();
+	strict_al = rom_stealth_is_strict_applist_current();
+	if (!hide_al && !strict_al)
+		return false;
+	ino_appid = from_kuid(&init_user_ns, inode->i_uid) % 100000U;
+	if (ino_appid >= 10000 && ino_appid != cur_appid()) {
+		if (strict_al)
+			return true;
+		return rom_stealth_is_hidden_pkg_appid(ino_appid);
+	}
+	if (hide_al && ino_appid < 10000U && rs_is_hidden_sdcard_dir_inode(inode))
+		return true;
+	return false;
+}
+
+bool rom_stealth_is_hidden_dirent(struct file *dir_file, const char *name, int namlen)
+{
+	if (cur_appid() < 10000U || !name || namlen <= 0)
+		return false;
+	if (namlen == 15 && memcmp(name, "stealth_uid_map", 15) == 0)
+		return true;
+	if (namlen == 16 && memcmp(name, "stealth_profiles", 16) == 0)
+		return true;
+	if ((namlen == 14 && memcmp(name, "StealthBackups", 14) == 0) ||
+	    (namlen == 8 && memcmp(name, "KuySpoof", 8) == 0))
+		return true;
+	if ((namlen == 21 && memcmp(name, ".stealth_profile.conf", 21) == 0) ||
+	    (namlen == 14 && memcmp(name, ".stealth_sprop", 14) == 0) ||
+	    (namlen == 21 && memcmp(name, ".stealth_otacerts.zip", 21) == 0))
+		return true;
+	if (namlen == 3 && memcmp(name, "adb", 3) == 0 && dir_file &&
+	    dir_file->f_path.dentry && dir_file->f_path.dentry->d_name.len == 4 &&
+	    memcmp(dir_file->f_path.dentry->d_name.name, "data", 4) == 0)
+		return true;
+	if (namlen == 2 && memcmp(name, "su", 2) == 0)
+		return true;
+	return false;
+}
+
+bool rom_stealth_is_hidden_map_file(struct file *file)
+{
+	struct dentry *d, *parent;
+	int depth;
+	bool hit = false;
+	if (!file || cur_appid() < 10000U)
+		return false;
+	rcu_read_lock();
+	d = file->f_path.dentry;
+	if (d && d->d_name.name) {
+		if (strnstr(d->d_name.name, "frida", d->d_name.len) ||
+		    strnstr(d->d_name.name, "lsposed", d->d_name.len) ||
+		    strnstr(d->d_name.name, "magisk", d->d_name.len) ||
+		    strnstr(d->d_name.name, "stealth_prop", d->d_name.len) ||
+		    strnstr(d->d_name.name, "android_prop_compat", d->d_name.len)) {
+			rcu_read_unlock();
+			return true;
+		}
+	}
+	for (depth = 0; d && depth < 16; depth++) {
+		parent = READ_ONCE(d->d_parent);
+		if (d->d_name.len == 3 && d->d_name.name &&
+		    memcmp(d->d_name.name, "adb", 3) == 0 && parent &&
+		    ((d->d_sb && parent == d->d_sb->s_root) ||
+		     (parent->d_name.len == 4 && parent->d_name.name &&
+		      memcmp(parent->d_name.name, "data", 4) == 0))) {
+			hit = true;
+			break;
+		}
+		if (!parent || parent == d)
+			break;
+		d = parent;
+	}
+	rcu_read_unlock();
+	return hit;
+}
+
+static bool rs_k_is_hidden_prop(const char *name, const char *target_brand)
+{
+	if (!name || !name[0])
+		return false;
+	if (strncmp(name, "ro.nad.", 7) == 0 ||
+	    strncmp(name, "ro.lineage.", 11) == 0 ||
+	    strncmp(name, "ro.du.", 6) == 0 ||
+	    strncmp(name, "persist.sys.du.", 15) == 0 ||
+	    strcmp(name, "ro.modversion") == 0 ||
+	    strcmp(name, "init.svc.sys_cfg_sync") == 0)
+		return true;
+
+	if (!target_brand || !target_brand[0])
+		return false;
+
+	{
+		bool tgt_xiaomi = (strcmp(target_brand, "xiaomi") == 0 ||
+				   strcmp(target_brand, "redmi") == 0 ||
+				   strcmp(target_brand, "poco") == 0);
+		bool tgt_samsung = (strcmp(target_brand, "samsung") == 0);
+		bool tgt_oplus = (strcmp(target_brand, "oppo") == 0 ||
+				  strcmp(target_brand, "realme") == 0 ||
+				  strcmp(target_brand, "oneplus") == 0);
+		bool tgt_vivo = (strcmp(target_brand, "vivo") == 0 ||
+				 strcmp(target_brand, "iqoo") == 0);
+		bool tgt_huawei = (strcmp(target_brand, "huawei") == 0 ||
+				   strcmp(target_brand, "honor") == 0);
+
+		if (!tgt_xiaomi && (strncmp(name, "ro.ril.miui.", 12) == 0 ||
+				    strncmp(name, "ro.miui.", 8) == 0 ||
+				    strncmp(name, "persist.sys.miui.", 17) == 0 ||
+				    strncmp(name, "ro.vendor.miui.", 15) == 0))
+			return true;
+		if (!tgt_samsung && (strncmp(name, "ro.csc.", 7) == 0 ||
+				     strncmp(name, "ro.samsung.", 11) == 0 ||
+				     strncmp(name, "ro.boot.knox", 12) == 0 ||
+				     strncmp(name, "ro.security.vaultkeeper", 23) == 0))
+			return true;
+		if (!tgt_oplus && (strncmp(name, "ro.oplus.", 9) == 0 ||
+				   strncmp(name, "ro.oppo.", 8) == 0 ||
+				   strncmp(name, "ro.vendor.oplus.", 16) == 0 ||
+				   strncmp(name, "ro.realme.", 10) == 0))
+			return true;
+		if (!tgt_vivo && (strncmp(name, "ro.vivo.", 8) == 0 ||
+				  strncmp(name, "persist.vivo.", 13) == 0))
+			return true;
+		if (!tgt_huawei && (strncmp(name, "ro.huawei.", 10) == 0 ||
+				    strncmp(name, "ro.hw.", 6) == 0 ||
+				    strncmp(name, "ro.config.hw_", 13) == 0))
+			return true;
+	}
+	return false;
+}
+
+static bool rs_sprop_lookup(const char *sprop, size_t sprop_len,
+			    const char *key, char *val_out, size_t val_max)
+{
+	size_t klen, pos = 0;
+
+	if (!sprop || sprop_len == 0 || !key || !val_out || val_max < 2)
+		return false;
+	klen = strlen(key);
+	if (klen == 0 || (klen == 17 && memcmp(key, "ro.board.platform", 17) == 0))
+		return false;
+
+	while (pos < sprop_len) {
+		size_t end = pos;
+		size_t trim_end;
+		while (end < sprop_len && sprop[end] != '\n')
+			end++;
+		trim_end = end;
+		while (trim_end > pos &&
+		       (sprop[trim_end - 1] == '\r' || sprop[trim_end - 1] == ' '))
+			trim_end--;
+		if (trim_end > pos + klen + 1 && sprop[pos] != '#' &&
+		    sprop[pos + klen] == '=' &&
+		    memcmp(sprop + pos, key, klen) == 0) {
+			size_t vlen = trim_end - (pos + klen + 1);
+			if (vlen >= val_max)
+				vlen = val_max - 1;
+			memcpy(val_out, sprop + pos + klen + 1, vlen);
+			val_out[vlen] = '\0';
+			return vlen > 0;
+		}
+		pos = (end < sprop_len) ? (end + 1) : sprop_len;
+	}
+	return false;
+}
+
+static void rs_write_prop_info_val(char *pa_buf, size_t data_sz, u32 pi_off,
+				   const char *new_val)
+{
+	char *data = pa_buf + RS_PROP_AREA_HDR_SZ;
+	char *pi = data + pi_off;
+	u32 old_serial = *(u32 *)pi;
+	size_t vlen = strlen(new_val);
+
+	if (vlen < RS_PROP_VALUE_MAX) {
+		memset(pi + 4, 0, RS_PROP_VALUE_MAX);
+		memcpy(pi + 4, new_val, vlen);
+		*(u32 *)pi = ((u32)vlen << 24) | (old_serial & 0x0000FFFEU);
+		return;
+	}
+
+	/* Long property (>= 92 bytes): allocate from prop_area->bytes_used_ using AOSP kLongFlag layout */
+	{
+		u32 bytes_used = (u32)ALIGN(*(u32 *)pa_buf, 4);
+		u32 aligned = (u32)ALIGN(vlen + 1, 4);
+		static const char long_err[] = "Must use __system_property_read_callback() to read";
+
+		if (bytes_used >= RS_PROP_BT_SZ && bytes_used > pi_off &&
+		    (size_t)bytes_used + aligned <= data_sz) {
+			memcpy(data + bytes_used, new_val, vlen);
+			data[bytes_used + vlen] = '\0';
+			memset(pi + 4, 0, RS_PROP_VALUE_MAX);
+			memcpy(pi + 4, long_err, sizeof(long_err));
+			*(u32 *)(pi + 4 + 56) = bytes_used - pi_off;
+			*(u32 *)pi = (50U << 24) | RS_PROP_LONG_FLAG | (old_serial & 0x0000FFFEU);
+			*(u32 *)pa_buf = bytes_used + aligned;
+			return;
+		}
+	}
+
+	/* Safe fallback if area has no spare space */
+	memset(pi + 4, 0, RS_PROP_VALUE_MAX);
+	memcpy(pi + 4, new_val, RS_PROP_VALUE_MAX - 1);
+	*(u32 *)pi = ((RS_PROP_VALUE_MAX - 1) << 24) | (old_serial & 0x0000FFFEU);
+}
+
+static bool rs_patch_prop_area_trie(char *buf, size_t sz,
+				    const char *sprop, size_t sprop_len,
+				    const char *target_brand, bool mask_usb)
+{
+	u32 magic, version;
+	size_t data_sz;
+	char *data;
+	u32 *stack;
+	int sp = 0;
+	int visited = 0;
+	bool modified = false;
+
+	if (sz < RS_PROP_AREA_HDR_SZ + RS_PROP_BT_SZ)
+		return false;
+
+	magic = *(u32 *)(buf + 8);
+	version = *(u32 *)(buf + 12);
+	if (magic != RS_PROP_AREA_MAGIC || version != RS_PROP_AREA_VERSION)
+		return false;
+
+	data = buf + RS_PROP_AREA_HDR_SZ;
+	data_sz = sz - RS_PROP_AREA_HDR_SZ;
+
+	stack = kmalloc(512 * sizeof(u32), GFP_KERNEL);
+	if (!stack)
+		return false;
+
+	stack[sp++] = 0;
+	while (sp > 0 && visited < 4096) {
+		u32 bt_off = stack[--sp];
+		u32 prop_off, left_off, right_off, child_off;
+		visited++;
+
+		if ((bt_off & 3U) != 0 || (size_t)bt_off + RS_PROP_BT_SZ > data_sz)
+			continue;
+
+		prop_off = *(u32 *)(data + bt_off + 4);
+		left_off = *(u32 *)(data + bt_off + 8);
+		right_off = *(u32 *)(data + bt_off + 12);
+		child_off = *(u32 *)(data + bt_off + 16);
+
+		if (right_off && sp < 512)
+			stack[sp++] = right_off;
+		if (child_off && sp < 512)
+			stack[sp++] = child_off;
+		if (left_off && sp < 512)
+			stack[sp++] = left_off;
+
+		if (prop_off == 0 || (prop_off & 3U) != 0 ||
+		    (size_t)prop_off + RS_PROP_INFO_SZ + 2 > data_sz)
+			continue;
+
+		{
+			char *pi = data + prop_off;
+			char *pname = pi + RS_PROP_INFO_SZ;
+			size_t max_nlen = data_sz - ((size_t)prop_off + RS_PROP_INFO_SZ);
+			size_t nlen = strnlen(pname, max_nlen);
+			char ov_val[256];
+
+			if (nlen == 0 || nlen >= max_nlen)
+				continue;
+
+			if (rs_k_is_hidden_prop(pname, target_brand)) {
+				*(u32 *)(data + bt_off + 4) = 0;
+				memset(pi + 4, 0, RS_PROP_VALUE_MAX);
+				*(u32 *)pi = 0;
+				modified = true;
+				continue;
+			}
+
+			if (mask_usb) {
+				u32 serial = *(u32 *)pi;
+				u32 vlen = serial >> 24;
+				bool short_ok = !(serial & RS_PROP_LONG_FLAG) &&
+						vlen < RS_PROP_VALUE_MAX &&
+						pi[4 + vlen] == '\0';
+
+				if (strcmp(pname, "persist.sys.usb.config") == 0 ||
+				    strcmp(pname, "sys.usb.config") == 0 ||
+				    strcmp(pname, "sys.usb.state") == 0) {
+					if (short_ok && strstr(pi + 4, "adb") != NULL) {
+						rs_write_prop_info_val(buf, data_sz, prop_off, "mtp");
+						modified = true;
+					}
+					continue;
+				}
+				if (strcmp(pname, "sys.usb.ffs.ready") == 0) {
+					if (!short_ok || strcmp(pi + 4, "0") != 0) {
+						rs_write_prop_info_val(buf, data_sz, prop_off, "0");
+						modified = true;
+					}
+					continue;
+				}
+				if (strcmp(pname, "init.svc.adbd") == 0 ||
+				    strcmp(pname, "init.svc.adb_root") == 0) {
+					if (!short_ok || strcmp(pi + 4, "stopped") != 0) {
+						rs_write_prop_info_val(buf, data_sz, prop_off, "stopped");
+						modified = true;
+					}
+					continue;
+				}
+			}
+
+			if (sprop && rs_sprop_lookup(sprop, sprop_len, pname, ov_val, sizeof(ov_val))) {
+				rs_write_prop_info_val(buf, data_sz, prop_off, ov_val);
+				modified = true;
+			}
+		}
+	}
+
+	kfree(stack);
+	return modified;
+}
+
+static char *rs_read_sprop_file(const char *sprop_path, size_t *out_len)
+{
+	struct file *sf;
+	loff_t sz;
+	char *buf;
+	ssize_t r;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)
+	loff_t rpos = 0;
+#endif
+
+	*out_len = 0;
+	if (!sprop_path || sprop_path[0] != '/')
+		return NULL;
+	sf = filp_open(sprop_path, O_RDONLY, 0);
+	if (IS_ERR(sf))
+		return NULL;
+	sz = i_size_read(file_inode(sf));
+	if (sz <= 0 || sz > 65536) {
+		filp_close(sf, NULL);
+		return NULL;
+	}
+	buf = vmalloc((size_t)sz + 1);
+	if (!buf) {
+		filp_close(sf, NULL);
+		return NULL;
+	}
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)
+	r = kernel_read(sf, buf, (size_t)sz, &rpos);
+#else
+	r = kernel_read(sf, 0, buf, (unsigned long)sz);
+#endif
+	filp_close(sf, NULL);
+	if (r <= 0) {
+		vfree(buf);
+		return NULL;
+	}
+	buf[r] = '\0';
+	*out_len = (size_t)r;
+	return buf;
+}
+
+static void rs_extract_brand_lower(const char *sprop, size_t sprop_len,
+				   char *out, size_t out_len)
+{
+	char raw[48];
+	size_t i;
+
+	out[0] = '\0';
+	if (!sprop || sprop_len == 0 || out_len < 2)
+		return;
+	if (!rs_sprop_lookup(sprop, sprop_len, "ro.product.brand", raw, sizeof(raw)))
+		return;
+	for (i = 0; raw[i] && i + 1 < out_len; i++) {
+		char c = raw[i];
+		out[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+	}
+	out[i] = '\0';
+}
+
+static bool rs_is_buildprop_dentry(const struct dentry *d)
+{
+	const struct dentry *parent;
+	if (!d || !d->d_name.name)
+		return false;
+	parent = d->d_parent;
+	if (d->d_name.len == 12 && memcmp(d->d_name.name, "default.prop", 12) == 0) {
+		if (!parent || parent == d || (d->d_sb && parent == d->d_sb->s_root))
+			return true;
+		return false;
+	}
+	if (d->d_name.len == 10 && memcmp(d->d_name.name, "build.prop", 10) == 0 &&
+	    parent && parent->d_name.name) {
+		if ((parent->d_name.len == 6 && memcmp(parent->d_name.name, "system", 6) == 0) ||
+		    (parent->d_name.len == 6 && memcmp(parent->d_name.name, "vendor", 6) == 0) ||
+		    (parent->d_name.len == 7 && memcmp(parent->d_name.name, "product", 7) == 0) ||
+		    (parent->d_name.len == 10 && memcmp(parent->d_name.name, "system_ext", 10) == 0) ||
+		    (parent->d_name.len == 3 && memcmp(parent->d_name.name, "odm", 3) == 0))
+			return true;
+	}
+	return false;
+}
+
+static struct file *rs_wrap_buildprop_shadow(struct file *orig, const char *sprop_path)
+{
+	struct file *nf;
+	char *buf;
+	size_t sz = 0;
+	ssize_t w;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)
+	loff_t wpos = 0;
+#endif
+
+	buf = rs_read_sprop_file(sprop_path, &sz);
+	if (!buf || sz == 0)
+		return orig;
+
+	nf = shmem_kernel_file_setup("build.prop", (loff_t)sz, 0);
+	if (IS_ERR(nf)) {
+		vfree(buf);
+		return orig;
+	}
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)
+	w = kernel_write(nf, buf, sz, &wpos);
+#else
+	w = kernel_write(nf, buf, sz, 0);
+#endif
+	vfree(buf);
+	if (w != (ssize_t)sz) {
+		fput(nf);
+		return orig;
+	}
+
+	file_inode(nf)->i_uid = GLOBAL_ROOT_UID;
+	file_inode(nf)->i_gid = GLOBAL_ROOT_GID;
+	file_inode(nf)->i_mode = S_IFREG | 0644;
+	nf->f_pos = 0;
+	nf->f_mode = (nf->f_mode & ~FMODE_WRITE) | FMODE_READ | FMODE_LSEEK | FMODE_PREAD;
+	nf->f_flags = (nf->f_flags & ~O_ACCMODE) | O_RDONLY;
+	fput(orig);
+	return nf;
+}
+
+struct file *rom_stealth_maybe_wrap_prop_file(struct file *orig)
+{
+	struct dentry *d, *parent;
+	loff_t sz;
+	char *buf;
+	char *sprop_buf = NULL;
+	size_t sprop_len = 0;
+	char spath[128] = {0};
+	char target_brand[32] = {0};
+	char dname[96];
+	struct file *nf;
+	ssize_t r, w;
+	bool modified;
+	u32 uid;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)
+	loff_t rpos = 0, wpos = 0;
+#endif
+
+	if (!orig || IS_ERR(orig))
+		return orig;
+	uid = cur_uid();
+	if (cur_appid() < 10000U)
+		return orig;
+
+	d = orig->f_path.dentry;
+	if (!d || !d->d_name.name)
+		return orig;
+
+	/* 1. Kernel-level build.prop shmem shadow: defeats raw svc #0 openat bypassing libc/Java */
+	if (rs_is_buildprop_dentry(d)) {
+		if (stealth_lookup_sprop_path(uid, spath, sizeof(spath)))
+			return rs_wrap_buildprop_shadow(orig, spath);
+		return orig;
+	}
+
+	/* 2. Universal /dev/__properties__/* shmem shadow: defeats raw svc #0 mmap of build_prop/default_prop/system_prop */
+	parent = d->d_parent;
+	if (!parent || !parent->d_name.name || parent->d_name.len != 14 ||
+	    memcmp(parent->d_name.name, "__properties__", 14) != 0)
+		return orig;
+
+	if ((d->d_name.len == 17 && memcmp(d->d_name.name, "properties_serial", 17) == 0) ||
+	    (d->d_name.len == 13 && memcmp(d->d_name.name, "property_info", 13) == 0))
+		return orig;
+
+	sz = i_size_read(file_inode(orig));
+	if (sz < 4096 || sz > 262144)
+		return orig;
+
+	buf = vmalloc((size_t)sz);
+	if (!buf)
+		return orig;
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)
+	r = kernel_read(orig, buf, (size_t)sz, &rpos);
+#else
+	r = kernel_read(orig, 0, buf, (unsigned long)sz);
+#endif
+	if (r != (ssize_t)sz) {
+		vfree(buf);
+		return orig;
+	}
+
+	if (stealth_lookup_sprop_path(uid, spath, sizeof(spath))) {
+		sprop_buf = rs_read_sprop_file(spath, &sprop_len);
+		if (sprop_buf)
+			rs_extract_brand_lower(sprop_buf, sprop_len, target_brand, sizeof(target_brand));
+	}
+
+	modified = rs_patch_prop_area_trie(buf, (size_t)sz, sprop_buf, sprop_len, target_brand,
+					   rom_stealth_is_hide_dev_current() || sprop_buf != NULL);
+	if (sprop_buf)
+		vfree(sprop_buf);
+
+	/* Zero-overhead pass-through when this prop_area has no matching USB/ROM/profile keys */
+	if (!modified) {
+		vfree(buf);
+		return orig;
+	}
+
+	rs_strcopy(dname, d->d_name.name, sizeof(dname));
+	nf = shmem_kernel_file_setup(dname, sz, 0);
+	if (IS_ERR(nf)) {
+		vfree(buf);
+		return orig;
+	}
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)
+	w = kernel_write(nf, buf, (size_t)sz, &wpos);
+#else
+	w = kernel_write(nf, buf, (size_t)sz, 0);
+#endif
+	vfree(buf);
+	if (w != (ssize_t)sz) {
+		fput(nf);
+		return orig;
+	}
+
+	file_inode(nf)->i_uid = GLOBAL_ROOT_UID;
+	file_inode(nf)->i_gid = GLOBAL_ROOT_GID;
+	file_inode(nf)->i_mode = S_IFREG | 0444;
+	nf->f_pos = 0;
+	nf->f_mode = (nf->f_mode & ~FMODE_WRITE) | FMODE_READ | FMODE_LSEEK | FMODE_PREAD;
+	nf->f_flags = (nf->f_flags & ~O_ACCMODE) | O_RDONLY;
+	fput(orig);
+	return nf;
+}
+
+static const char *rs_strip_sdcard_prefix(const char *path, bool *is_root)
+{
+	static const char * const prefixes[] = {
+		"/sdcard",
+		"/mnt/sdcard",
+		"/storage/emulated/0",
+		"/storage/self/primary",
+		"/mnt/user/0/primary",
+		"/data/media/0",
+	};
+	size_t i;
+
+	*is_root = false;
+	for (i = 0; i < ARRAY_SIZE(prefixes); i++) {
+		size_t plen = strlen(prefixes[i]);
+		if (strncmp(path, prefixes[i], plen) == 0) {
+			const char *p = path + plen;
+			if (*p == '\0') {
+				*is_root = true;
+				return "";
+			}
+			if (*p == '/') {
+				while (*p == '/')
+					p++;
+				if (*p == '\0') {
+					*is_root = true;
+					return "";
+				}
+				return p;
+			}
+		}
+	}
+	return NULL;
+}
+
+static bool rs_has_dotdot_component(const char *rel)
+{
+	const char *p = rel;
+	while (*p) {
+		if (p[0] == '.' && p[1] == '.' && (p[2] == '\0' || p[2] == '/'))
+			return true;
+		while (*p && *p != '/')
+			p++;
+		while (*p == '/')
+			p++;
+	}
+	return false;
+}
+
+static bool rs_is_allowed_isolated_sdcard_rel(const char *rel)
+{
+	if (!rel || rs_has_dotdot_component(rel))
+		return false;
+	if (strcmp(rel, "Android") == 0)
+		return true;
+	if (strncmp(rel, "Android/data", 12) == 0 && (rel[12] == '\0' || rel[12] == '/'))
+		return true;
+	if (strncmp(rel, "Android/obb", 11) == 0 && (rel[11] == '\0' || rel[11] == '/'))
+		return true;
+	if (strncmp(rel, "Android/media", 13) == 0 && (rel[13] == '\0' || rel[13] == '/'))
+		return true;
+	return false;
+}
+
+static bool rs_ends_with(const char *str, const char *suffix)
+{
+	size_t slen, suflen;
+	if (!str || !suffix)
+		return false;
+	slen = strlen(str);
+	suflen = strlen(suffix);
+	if (slen < suflen)
+		return false;
+	return memcmp(str + (slen - suflen), suffix, suflen) == 0;
+}
+
+static bool rs_is_hw_fingerprint_kpath(const char *buf)
+{
+	if (strcmp(buf, "/proc/partitions") == 0 ||
+	    strcmp(buf, "/proc/bus/input/devices") == 0 ||
+	    strcmp(buf, "/sys/class/power_supply/battery/charge_full") == 0 ||
+	    strcmp(buf, "/sys/class/power_supply/battery/cycle_count") == 0 ||
+	    strcmp(buf, "/sys/class/power_supply/bms/charge_full") == 0 ||
+	    strcmp(buf, "/sys/class/power_supply/bms/cycle_count") == 0)
+		return true;
+
+	if (strncmp(buf, "/sys/block/", 11) == 0 ||
+	    strncmp(buf, "/sys/class/mmc_host/", 20) == 0 ||
+	    strncmp(buf, "/sys/devices/platform/soc/", 26) == 0) {
+		if (rs_ends_with(buf, "/cid") ||
+		    rs_ends_with(buf, "/serial") ||
+		    rs_ends_with(buf, "/manfid") ||
+		    rs_ends_with(buf, "/oemid") ||
+		    rs_ends_with(buf, "/unique_number") ||
+		    rs_ends_with(buf, "/string_descriptors/serial_number"))
+			return true;
+	}
+
+	if (strncmp(buf, "/sys/devices/system/cpu/", 24) == 0) {
+		if (rs_ends_with(buf, "/regs/identification/midr_el1") ||
+		    rs_ends_with(buf, "/regs/identification/revidr_el1"))
+			return true;
+	}
+
+	return false;
+}
+
+static int rs_check_kpath_internal(const char *buf, bool is_open, int open_flags)
+{
+	const char *rel;
+	bool is_root = false;
+
+	if (!buf || !buf[0] || cur_appid() < 10000U)
+		return 0;
+
+	if (strncmp(buf, "/data/adb", 9) == 0 ||
+	    strncmp(buf, "/data/misc/stealth_profiles", 27) == 0 ||
+	    strncmp(buf, "/system/addon.d", 15) == 0 ||
+	    strcmp(buf, "/proc/stealth_uid_map") == 0 ||
+	    strcmp(buf, "/dev/socket/adbd") == 0 ||
+	    strcmp(buf, "/vendor/etc/selinux/vendor_sepolicy.cil") == 0 ||
+	    strcmp(buf, "/vendor/etc/selinux/vendor_file_contexts") == 0 ||
+	    strcmp(buf, "/sbin/su") == 0 ||
+	    strcmp(buf, "/system/bin/su") == 0 ||
+	    strcmp(buf, "/system/xbin/su") == 0 ||
+	    strcmp(buf, "/data/local/xbin/su") == 0 ||
+	    strcmp(buf, "/data/local/bin/su") == 0 ||
+	    strcmp(buf, "/data/local/su") == 0 ||
+	    strcmp(buf, "/system/sd/xbin/su") == 0 ||
+	    strcmp(buf, "/system/bin/failsafe/su") == 0 ||
+	    strcmp(buf, "/su/bin/su") == 0 ||
+	    strcmp(buf, "/vendor/bin/su") == 0 ||
+	    strcmp(buf, "/odm/bin/su") == 0 ||
+	    strcmp(buf, "/system/app/Superuser.apk") == 0)
+		return -ENOENT;
+
+	if (stealth_is_enrolled_uid(cur_uid()) && rs_is_hw_fingerprint_kpath(buf))
+		return -ENOENT;
+
+	rel = rs_strip_sdcard_prefix(buf, &is_root);
+	if (rel) {
+		if (!is_root &&
+		    ((strncmp(rel, "StealthBackups", 14) == 0 && (rel[14] == '\0' || rel[14] == '/')) ||
+		     (strncmp(rel, "KuySpoof", 8) == 0 && (rel[8] == '\0' || rel[8] == '/'))))
+			return -ENOENT;
+
+		/* Public storage isolation: defeats MANAGE_EXTERNAL_STORAGE & direct /sdcard scans */
+		if (rom_stealth_is_iso_storage_current()) {
+			if (is_root) {
+				if (is_open && (open_flags & O_DIRECTORY))
+					return -EACCES;
+				return 0;
+			}
+			if (!rs_is_allowed_isolated_sdcard_rel(rel))
+				return -ENOENT;
+		}
+	}
+	return 0;
+}
+
+static int rs_check_path_internal(const char __user *filename, bool is_open, int open_flags)
+{
+	char buf[256];
+	long n;
+
+	if (!filename || cur_appid() < 10000U)
+		return 0;
+	n = strncpy_from_user(buf, filename, sizeof(buf) - 1);
+	if (n <= 0)
+		return 0;
+	buf[sizeof(buf) - 1] = 0;
+	return rs_check_kpath_internal(buf, is_open, open_flags);
+}
+
+bool rom_stealth_is_blocked_name(const char __user *filename)
+{
+	return rs_check_path_internal(filename, false, 0) != 0;
+}
+
+bool rom_stealth_is_blocked_kpath(const char *path)
+{
+	return rs_check_kpath_internal(path, false, 0) != 0;
+}
+
+int rom_stealth_check_open_path(const char __user *filename, int flags)
+{
+	return rs_check_path_internal(filename, true, flags);
+}
+
+static bool rs_is_data_or_storage_kpath(const char *path)
+{
+	if (!path || path[0] != '/')
+		return false;
+	if (strcmp(path, "/data") == 0 || strncmp(path, "/data/", 6) == 0 ||
+	    strcmp(path, "/sdcard") == 0 || strncmp(path, "/sdcard/", 8) == 0 ||
+	    strcmp(path, "/storage") == 0 || strncmp(path, "/storage/", 9) == 0 ||
+	    strcmp(path, "/mnt/sdcard") == 0 || strncmp(path, "/mnt/sdcard/", 12) == 0 ||
+	    strncmp(path, "/mnt/user/", 10) == 0)
+		return true;
+	return false;
+}
+
+static void rs_adjust_statfs_kpath(const char *path, struct kstatfs *st)
+{
+	u32 uid = cur_uid();
+	u32 storage_gb = 0;
+	char bid[48] = {0};
+	bool enrolled = false;
+	unsigned long flags;
+	u32 h1 = 2166136261U, h2 = 0x9e3779b9U;
+	u64 orig_blocks, target_blocks, free_bp, avail_bp, step, new_bfree, new_bavail;
+	int i;
+
+	if (!path || !st || cur_appid() < 10000U || st->f_bsize <= 0 || st->f_blocks == 0)
+		return;
+	if (!rs_is_data_or_storage_kpath(path))
+		return;
+
+	spin_lock_irqsave(&stealth_lock, flags);
+	for (i = 0; i < MAX_STEALTH_UIDS; i++) {
+		if (g_uid_map[i].used && g_uid_map[i].uid == uid) {
+			enrolled = true;
+			storage_gb = g_uid_map[i].storage_gb;
+			rs_strcopy(bid, g_uid_map[i].boot_id, sizeof(bid));
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&stealth_lock, flags);
+
+	if (!enrolled)
+		return;
+
+	for (i = 0; bid[i]; i++) {
+		h1 = (h1 ^ (unsigned char)bid[i]) * 16777619U;
+		h2 = (h2 ^ ((unsigned char)bid[i] + (u32)i)) * 0x5bd1e995U;
+	}
+	if (!bid[0]) {
+		h1 ^= uid;
+		h2 ^= (uid * 2654435761U);
+	}
+
+	/* Perturb filesystem UUID / f_fsid per profile so StatFs/statvfs cannot link profiles */
+	st->f_fsid.val[0] ^= (int)(h1 | 1U);
+	st->f_fsid.val[1] ^= (int)(h2 | 1U);
+
+	orig_blocks = st->f_blocks;
+	if (orig_blocks >= 10000ULL) {
+		step = div64_u64(orig_blocks, 10000ULL);
+		free_bp = div64_u64(st->f_bfree, step);
+		avail_bp = div64_u64(st->f_bavail, step);
+	} else {
+		free_bp = div64_u64(st->f_bfree * 10000ULL, orig_blocks);
+		avail_bp = div64_u64(st->f_bavail * 10000ULL, orig_blocks);
+	}
+	if (free_bp > 10000ULL)
+		free_bp = 10000ULL;
+	if (avail_bp > free_bp)
+		avail_bp = free_bp;
+
+	if (storage_gb >= 16U && storage_gb <= 1024U) {
+		u64 usable_mb = ((u64)storage_gb * 870ULL); /* ~85% usable userdata partition */
+		u32 jit_mb = h1 & 0x3FFU; /* 0..1023 MB */
+		s64 delta_mb = (s64)jit_mb - 512;
+		u64 target_bytes;
+		s64 bp_delta = (s64)((h2 >> 8) % 801U) - 400; /* +/- 4% per-profile free ratio */
+		u64 gap_bp = free_bp - avail_bp;
+
+		if ((s64)usable_mb + delta_mb > 4096)
+			usable_mb = (u64)((s64)usable_mb + delta_mb);
+		target_bytes = usable_mb * 1024ULL * 1024ULL;
+		target_blocks = div64_u64(target_bytes, (u64)st->f_bsize);
+		if (target_blocks < 10000ULL)
+			target_blocks = 10000ULL;
+
+		if ((s64)free_bp + bp_delta < 1200)
+			free_bp = 1200;
+		else if ((s64)free_bp + bp_delta > 9200)
+			free_bp = 9200;
+		else
+			free_bp = (u64)((s64)free_bp + bp_delta);
+		avail_bp = (free_bp > gap_bp) ? (free_bp - gap_bp) : free_bp;
+
+		st->f_blocks = target_blocks;
+		new_bfree = div64_u64(target_blocks, 10000ULL) * free_bp;
+		new_bavail = div64_u64(target_blocks, 10000ULL) * avail_bp;
+		if (new_bfree > target_blocks)
+			new_bfree = target_blocks;
+		if (new_bavail > new_bfree)
+			new_bavail = new_bfree;
+		st->f_bfree = new_bfree;
+		st->f_bavail = new_bavail;
+	} else if (orig_blocks >= 10000ULL) {
+		/* Stock mode: keep host partition class, jitter free/avail slightly per profile */
+		s64 bp_delta = (s64)((h2 >> 8) % 301U) - 150; /* +/- 1.5% */
+		u64 gap_bp = free_bp - avail_bp;
+		if ((s64)free_bp + bp_delta < 500)
+			free_bp = 500;
+		else if ((s64)free_bp + bp_delta > 9500)
+			free_bp = 9500;
+		else
+			free_bp = (u64)((s64)free_bp + bp_delta);
+		avail_bp = (free_bp > gap_bp) ? (free_bp - gap_bp) : free_bp;
+		new_bfree = div64_u64(orig_blocks, 10000ULL) * free_bp;
+		new_bavail = div64_u64(orig_blocks, 10000ULL) * avail_bp;
+		if (new_bfree > orig_blocks)
+			new_bfree = orig_blocks;
+		if (new_bavail > new_bfree)
+			new_bavail = new_bfree;
+		st->f_bfree = new_bfree;
+		st->f_bavail = new_bavail;
+	}
+}
+
+void rom_stealth_adjust_statfs(const char __user *pathname, struct kstatfs *st)
+{
+	char buf[256];
+	long n;
+
+	if (!pathname || !st || cur_appid() < 10000U)
+		return;
+	n = strncpy_from_user(buf, pathname, sizeof(buf) - 1);
+	if (n <= 0)
+		return;
+	buf[sizeof(buf) - 1] = 0;
+	rs_adjust_statfs_kpath(buf, st);
+}
+
+bool stealth_is_enrolled_uid(u32 uid)
+{
+	unsigned long flags;
+	int i;
+	bool found = false;
+	if ((uid % 100000U) < 10000U)
+		return false;
+	spin_lock_irqsave(&stealth_lock, flags);
+	for (i = 0; i < MAX_STEALTH_UIDS; i++) {
+		if (g_uid_map[i].used && g_uid_map[i].uid == uid) {
+			found = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&stealth_lock, flags);
+	return found;
+}
+
+bool stealth_lookup_hw(u32 uid, char *out, size_t len)
+{
+	unsigned long flags;
+	int i;
+	bool found = false;
+	spin_lock_irqsave(&stealth_lock, flags);
+	for (i = 0; i < MAX_STEALTH_UIDS; i++) {
+		if (g_uid_map[i].used && g_uid_map[i].uid == uid && g_uid_map[i].hw[0]) {
+			rs_strcopy(out, g_uid_map[i].hw, len);
+			found = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&stealth_lock, flags);
+	return found;
+}
+
+bool stealth_lookup_soc_serial(u32 uid, char *out, size_t len)
+{
+	unsigned long flags;
+	int i;
+	bool found = false;
+	spin_lock_irqsave(&stealth_lock, flags);
+	for (i = 0; i < MAX_STEALTH_UIDS; i++) {
+		if (g_uid_map[i].used && g_uid_map[i].uid == uid && g_uid_map[i].soc_serial[0]) {
+			rs_strcopy(out, g_uid_map[i].soc_serial, len);
+			found = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&stealth_lock, flags);
+	return found;
+}
+
+bool stealth_lookup_boot_id(u32 uid, char *out, size_t len)
+{
+	unsigned long flags;
+	int i;
+	bool found = false;
+	spin_lock_irqsave(&stealth_lock, flags);
+	for (i = 0; i < MAX_STEALTH_UIDS; i++) {
+		if (g_uid_map[i].used && g_uid_map[i].uid == uid && g_uid_map[i].boot_id[0]) {
+			rs_strcopy(out, g_uid_map[i].boot_id, len);
+			found = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&stealth_lock, flags);
+	return found;
+}
+
+static int rs_hex_nib(char c)
+{
+	if (c >= '0' && c <= '9')
+		return c - '0';
+	if (c >= 'a' && c <= 'f')
+		return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F')
+		return c - 'A' + 10;
+	return -1;
+}
+
+bool stealth_lookup_net_mac(u32 uid, const char *dev_name, unsigned char out_mac[6])
+{
+	char bid[48];
+	int i;
+
+	if (!dev_name || !out_mac || (uid % 100000U) < 10000U)
+		return false;
+	if (strcmp(dev_name, "wlan0") != 0 && strcmp(dev_name, "eth0") != 0)
+		return false;
+	if (!stealth_lookup_boot_id(uid, bid, sizeof(bid)) || strlen(bid) < 12)
+		return false;
+	for (i = 0; i < 6; i++) {
+		int hi = rs_hex_nib(bid[i * 2]);
+		int lo = rs_hex_nib(bid[i * 2 + 1]);
+		if (hi < 0 || lo < 0)
+			return false;
+		out_mac[i] = (unsigned char)((hi << 4) | lo);
+	}
+	out_mac[0] = (out_mac[0] & 0xFC) | 0x02;
+	return true;
+}
+
+bool stealth_lookup_uptime_off(u32 uid, u64 *out)
+{
+	unsigned long flags;
+	int i;
+	bool found = false;
+	spin_lock_irqsave(&stealth_lock, flags);
+	for (i = 0; i < MAX_STEALTH_UIDS; i++) {
+		if (g_uid_map[i].used && g_uid_map[i].uid == uid && g_uid_map[i].uptime_off > 0) {
+			*out = g_uid_map[i].uptime_off;
+			found = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&stealth_lock, flags);
+	return found;
+}
+
+bool stealth_lookup_ram_mb(u32 uid, u32 *out)
+{
+	unsigned long flags;
+	int i;
+	bool found = false;
+	spin_lock_irqsave(&stealth_lock, flags);
+	for (i = 0; i < MAX_STEALTH_UIDS; i++) {
+		if (g_uid_map[i].used && g_uid_map[i].uid == uid && g_uid_map[i].ram_mb > 0) {
+			*out = g_uid_map[i].ram_mb;
+			found = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&stealth_lock, flags);
+	return found;
+}
+
+bool stealth_lookup_storage_gb(u32 uid, u32 *out)
+{
+	unsigned long flags;
+	int i;
+	bool found = false;
+	if (!out)
+		return false;
+	spin_lock_irqsave(&stealth_lock, flags);
+	for (i = 0; i < MAX_STEALTH_UIDS; i++) {
+		if (g_uid_map[i].used && g_uid_map[i].uid == uid && g_uid_map[i].storage_gb > 0) {
+			*out = g_uid_map[i].storage_gb;
+			found = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&stealth_lock, flags);
+	return found;
+}
+
+bool stealth_lookup_sprop_path(u32 uid, char *out, size_t len)
+{
+	unsigned long flags;
+	int i;
+	bool found = false;
+	if (!out || len == 0)
+		return false;
+	spin_lock_irqsave(&stealth_lock, flags);
+	for (i = 0; i < MAX_STEALTH_UIDS; i++) {
+		if (g_uid_map[i].used && g_uid_map[i].uid == uid && g_uid_map[i].sprop_path[0]) {
+			rs_strcopy(out, g_uid_map[i].sprop_path, len);
+			found = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&stealth_lock, flags);
+	return found;
+}
+
+long rom_stealth_get_sprop_prctl(unsigned long ubuf, unsigned long ulen)
+{
+	u32 uid = cur_uid();
+	char spath[128];
+	size_t slen;
+
+	if (cur_appid() < 10000U || !ubuf || ulen < 16 || ulen > 4096)
+		return -EINVAL;
+	if (!stealth_lookup_sprop_path(uid, spath, sizeof(spath)))
+		return -EINVAL;
+	slen = strlen(spath);
+	if (slen + 1 > ulen)
+		return -ENAMETOOLONG;
+	if (copy_to_user((void __user *)ubuf, spath, slen + 1))
+		return -EFAULT;
+	return (long)slen;
+}
+
+long rom_stealth_get_uptime_off_prctl(unsigned long uout)
+{
+	u32 uid = cur_uid();
+	u64 off = 0;
+
+	if (!uout)
+		return -EINVAL;
+	if (cur_appid() >= 10000U)
+		(void)stealth_lookup_uptime_off(uid, &off);
+	if (copy_to_user((void __user *)uout, &off, sizeof(off)))
+		return -EFAULT;
+	return 0;
+}
+
+static bool rs_has_dirty_token(const char *s)
+{
+	static const char * const bad[] = {
+		"dirty", "lineage", "nad", "nusantara", "crdroid", "evolution",
+		"derp", "custom", "ksu", "bakasu", "sukisu", "apatch", "magisk",
+		"labubu", "serverhive", "unofficial", "eng", "+",
+	};
+	size_t i;
+	if (!s)
+		return false;
+	for (i = 0; i < ARRAY_SIZE(bad); i++) {
+		if (strstr(s, bad[i]) != NULL)
+			return true;
+	}
+	return false;
+}
+
+void rom_stealth_sanitize_uts_release(const char *orig, char *out, size_t len)
+{
+	char base[32] = {0};
+	size_t bi = 0;
+	const char *p = orig;
+	const char *gki;
+
+	if (!out || len == 0)
+		return;
+	if (p) {
+		while (*p && bi + 1 < sizeof(base) && ((*p >= '0' && *p <= '9') || *p == '.'))
+			base[bi++] = *p++;
+	}
+	if (bi == 0) {
+		snprintf(base, sizeof(base), "%u.%u.%u",
+			 (LINUX_VERSION_CODE >> 16) & 0xFF,
+			 (LINUX_VERSION_CODE >> 8) & 0xFF,
+			 LINUX_VERSION_CODE & 0xFF);
+	}
+	if (orig && !rs_has_dirty_token(orig)) {
+		rs_strcopy(out, orig, len);
+		return;
+	}
+	/* Preserve clean GKI tag (e.g. -android13-5) when present, otherwise use -perf */
+	gki = orig ? strstr(orig, "-android") : NULL;
+	if (gki) {
+		char tag[24] = {0};
+		size_t ti = 0;
+		int dashes = 0;
+		while (gki[ti] && ti + 1 < sizeof(tag)) {
+			if (gki[ti] == '-') {
+				dashes++;
+				if (dashes > 2)
+					break;
+			}
+			tag[ti] = gki[ti];
+			ti++;
+		}
+		snprintf(out, len, "%s%s", base, tag);
+	} else {
+		snprintf(out, len, "%s-perf", base);
+	}
+}
+
+void rom_stealth_sanitize_uts_version(const char *orig, char *out, size_t len)
+{
+	const char *smp;
+	if (!out || len == 0)
+		return;
+	if (orig) {
+		smp = strstr(orig, "SMP");
+		if (smp) {
+			snprintf(out, len, "#1 %s", smp);
+			return;
+		}
+	}
+	rs_strcopy(out, "#1 SMP PREEMPT", len);
+}
+
+void rom_stealth_format_proc_version(const char *sysname, const char *release,
+				     const char *version, char *out, size_t len)
+{
+	char clean_rel[65];
+	char clean_ver[65];
+	const char *compiler;
+
+	if (!out || len == 0)
+		return;
+	rom_stealth_sanitize_uts_release(release, clean_rel, sizeof(clean_rel));
+	rom_stealth_sanitize_uts_version(version, clean_ver, sizeof(clean_ver));
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
+	compiler = "Android clang version 14.0.6";
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)
+	compiler = "Android clang version 10.0.7";
+#else
+	compiler = "gcc version 4.9.x 20150123 (prerelease) (GCC)";
+#endif
+	snprintf(out, len, "%s version %s (android-build@abfarm) (%s) %s\n",
+		 (sysname && sysname[0]) ? sysname : "Linux",
+		 clean_rel, compiler, clean_ver);
+}
+
+static ssize_t stealth_uid_map_write(struct file *file, const char __user *ubuf, size_t count, loff_t *ppos)
+{
+	char kbuf[384];
+	u32 uid = 0, ram_mb = 0, storage_gb = 0;
+	u64 up = 0;
+	char hw[96] = {0}, serial[32] = {0}, bid[48] = {0}, spath[128] = {0};
+	unsigned long flags;
+	int i, slot = -1;
+
+	if (cur_uid() != 0 && cur_uid() != 1000)
+		return -EACCES;
+	if (count == 0 || count >= sizeof(kbuf))
+		return -EINVAL;
+	if (copy_from_user(kbuf, ubuf, count))
+		return -EFAULT;
+	kbuf[count] = 0;
+
+	if (strncmp(kbuf, "clear", 5) == 0) {
+		spin_lock_irqsave(&stealth_lock, flags);
+		memset(g_uid_map, 0, sizeof(g_uid_map));
+		spin_unlock_irqrestore(&stealth_lock, flags);
+		return count;
+	}
+	if (strncmp(kbuf, "hide_dev:", 9) == 0 ||
+	    strncmp(kbuf, "hide_al:", 8) == 0 ||
+	    strncmp(kbuf, "strict_al:", 10) == 0 ||
+	    strncmp(kbuf, "iso_storage:", 12) == 0 ||
+	    strncmp(kbuf, "hidden_pkgs:", 12) == 0) {
+		u32 tmp[MAX_HIDDEN_PKGS];
+		int max_c = MAX_HIDE_ENROLLED;
+		int cnt = 0;
+		char *p = strchr(kbuf, ':') + 1;
+		char *tok;
+		if (strncmp(kbuf, "hidden_pkgs:", 12) == 0)
+			max_c = MAX_HIDDEN_PKGS;
+		while ((tok = strsep(&p, ", \t\r\n")) != NULL && cnt < max_c) {
+			u32 v = 0;
+			if (*tok && kstrtou32(tok, 10, &v) == 0 && v >= 10000U)
+				tmp[cnt++] = v;
+		}
+		spin_lock_irqsave(&stealth_lock, flags);
+		if (strncmp(kbuf, "hide_dev:", 9) == 0) {
+			for (i = 0; i < cnt; i++) g_hide_dev_uids[i] = tmp[i];
+			g_hide_dev_cnt = cnt;
+		} else if (strncmp(kbuf, "hide_al:", 8) == 0) {
+			for (i = 0; i < cnt; i++) g_hide_al_uids[i] = tmp[i];
+			g_hide_al_cnt = cnt;
+		} else if (strncmp(kbuf, "strict_al:", 10) == 0) {
+			for (i = 0; i < cnt; i++) g_strict_al_uids[i] = tmp[i];
+			g_strict_al_cnt = cnt;
+		} else if (strncmp(kbuf, "iso_storage:", 12) == 0) {
+			for (i = 0; i < cnt; i++) g_iso_storage_uids[i] = tmp[i];
+			g_iso_storage_cnt = cnt;
+		} else {
+			for (i = 0; i < cnt; i++) g_hidden_appids[i] = tmp[i];
+			g_hidden_appid_cnt = cnt;
+		}
+		spin_unlock_irqrestore(&stealth_lock, flags);
+		return count;
+	}
+
+	{
+		char *p = kbuf;
+		char *tok;
+		size_t klen = strlen(kbuf);
+		while (klen > 0 && (kbuf[klen - 1] == '\n' || kbuf[klen - 1] == '\r'))
+			kbuf[--klen] = '\0';
+
+		tok = strsep(&p, "|");
+		if (!tok || !*tok || kstrtou32(tok, 10, &uid) != 0 || uid < 10000)
+			return -EINVAL;
+		tok = strsep(&p, "|");
+		if (tok && *tok) {
+			rs_strcopy(hw, tok, sizeof(hw));
+			for (i = 0; hw[i]; i++) {
+				if (hw[i] == '_')
+					hw[i] = ' ';
+			}
+		}
+		tok = strsep(&p, "|");
+		if (tok && *tok)
+			rs_strcopy(serial, tok, sizeof(serial));
+		tok = strsep(&p, "|");
+		if (tok && *tok)
+			rs_strcopy(bid, tok, sizeof(bid));
+		tok = strsep(&p, "|");
+		if (tok && *tok)
+			(void)kstrtou64(tok, 10, &up);
+		tok = strsep(&p, "|");
+		if (tok && *tok)
+			(void)kstrtou32(tok, 10, &ram_mb);
+		tok = strsep(&p, "|");
+		if (tok && *tok == '/')
+			rs_strcopy(spath, tok, sizeof(spath));
+		tok = strsep(&p, "|");
+		if (tok && *tok)
+			(void)kstrtou32(tok, 10, &storage_gb);
+	}
+
+	spin_lock_irqsave(&stealth_lock, flags);
+	for (i = 0; i < MAX_STEALTH_UIDS; i++) {
+		if (g_uid_map[i].used && g_uid_map[i].uid == uid) {
+			slot = i;
+			break;
+		}
+		if (!g_uid_map[i].used && slot < 0)
+			slot = i;
+	}
+	if (slot >= 0) {
+		g_uid_map[slot].used = true;
+		g_uid_map[slot].uid = uid;
+		rs_strcopy(g_uid_map[slot].hw, hw, sizeof(g_uid_map[slot].hw));
+		rs_strcopy(g_uid_map[slot].soc_serial, serial, sizeof(g_uid_map[slot].soc_serial));
+		rs_strcopy(g_uid_map[slot].boot_id, bid, sizeof(g_uid_map[slot].boot_id));
+		g_uid_map[slot].uptime_off = up;
+		g_uid_map[slot].ram_mb = ram_mb;
+		rs_strcopy(g_uid_map[slot].sprop_path, spath, sizeof(g_uid_map[slot].sprop_path));
+		g_uid_map[slot].storage_gb = storage_gb;
+	}
+	spin_unlock_irqrestore(&stealth_lock, flags);
+	return count;
+}
+
+static int stealth_uid_map_show(struct seq_file *m, void *v)
+{
+	unsigned long flags;
+	int i;
+	if (cur_uid() != 0 && cur_uid() != 1000)
+		return -EACCES;
+	spin_lock_irqsave(&stealth_lock, flags);
+	for (i = 0; i < MAX_STEALTH_UIDS; i++) {
+		if (g_uid_map[i].used) {
+			seq_printf(m, "%u|%s|%s|%s|%llu|%u|%s|%u\n",
+				   g_uid_map[i].uid, g_uid_map[i].hw,
+				   g_uid_map[i].soc_serial, g_uid_map[i].boot_id,
+				   g_uid_map[i].uptime_off, g_uid_map[i].ram_mb,
+				   g_uid_map[i].sprop_path, g_uid_map[i].storage_gb);
+		}
+	}
+	spin_unlock_irqrestore(&stealth_lock, flags);
+	return 0;
+}
+
+static int stealth_uid_map_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, stealth_uid_map_show, NULL);
+}
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 6, 0)
+static const struct proc_ops stealth_uid_map_fops = {
+	.proc_open = stealth_uid_map_open,
+	.proc_read = seq_read,
+	.proc_write = stealth_uid_map_write,
+	.proc_lseek = seq_lseek,
+	.proc_release = single_release,
+};
+#else
+static const struct file_operations stealth_uid_map_fops = {
+	.owner = THIS_MODULE,
+	.open = stealth_uid_map_open,
+	.read = seq_read,
+	.write = stealth_uid_map_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+#endif
+
+static int __init rom_stealth_init(void)
+{
+	proc_create("stealth_uid_map", 0600, NULL, &stealth_uid_map_fops);
+	return 0;
+}
+fs_initcall(rom_stealth_init);
