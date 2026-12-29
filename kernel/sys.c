@@ -588,8 +588,14 @@ error:
  * This function implements a generic ability to update ruid, euid,
  * and suid.  This allows you to implement the 4.4 compatible seteuid().
  */
+#ifdef CONFIG_KSU
+extern int ksu_handle_setresuid(uid_t ruid, uid_t euid, uid_t suid);
+#endif
 SYSCALL_DEFINE3(setresuid, uid_t, ruid, uid_t, euid, uid_t, suid)
 {
+#ifdef CONFIG_KSU
+	ksu_handle_setresuid(ruid, euid, suid);
+#endif
 	struct user_namespace *ns = current_user_ns();
 	const struct cred *old;
 	struct cred *new;
@@ -1149,12 +1155,18 @@ static int override_release(char __user *release, size_t len)
 	return ret;
 }
 
+#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
+extern void susfs_spoof_uname(struct new_utsname* tmp);
+#endif
 SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)
 {
 	struct new_utsname tmp;
 
 	down_read(&uts_sem);
 	memcpy(&tmp, utsname(), sizeof(tmp));
+#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
+	susfs_spoof_uname(&tmp);
+#endif
 	up_read(&uts_sem);
 	if (from_kuid(&init_user_ns, current_uid()) >= 10000U) { /* rom_stealth_clean_uname */
 		char _crel[sizeof(tmp.release)] = {0};
@@ -2259,7 +2271,11 @@ SYSCALL_DEFINE5(prctl, int, option, unsigned long, arg2, unsigned long, arg3,
 	if (option == 0x53544C51U)
 		return rom_stealth_get_sprop_prctl(arg2, arg3);
 	if (option == 0x53544C52U)
-		return rom_stealth_get_uptime_off_prctl(arg2);
+		return rom_stealth_get_uptime_off_prctl(arg2, arg3);
+	if (option == 0x53544C53U)
+		return rom_stealth_get_sprop_data_prctl(arg2, arg3);
+	if (option == 0x53544C54U)
+		return rom_stealth_get_conf_data_prctl(arg2, arg3);
 	struct task_struct *me = current;
 	struct task_struct *tsk;
 	unsigned char comm[sizeof(me->comm)];

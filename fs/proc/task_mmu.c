@@ -18,6 +18,10 @@
 #include <linux/mm_inline.h>
 #include <linux/ctype.h>
 
+#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+#include <linux/susfs_def.h>
+#endif
+
 #include <asm/elf.h>
 #include <asm/uaccess.h>
 #include <asm/tlbflush.h>
@@ -335,6 +339,10 @@ static void show_vma_header_prefix(struct seq_file *m,
 		   MAJOR(dev), MINOR(dev), ino);
 }
 
+#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+extern void susfs_sus_ino_for_show_map_vma(unsigned long ino, dev_t *out_dev, unsigned long *out_ino);
+#endif
+
 static void
 show_map_vma(struct seq_file *m, struct vm_area_struct *vma, int is_pid)
 {
@@ -347,13 +355,28 @@ show_map_vma(struct seq_file *m, struct vm_area_struct *vma, int is_pid)
 	unsigned long start, end;
 	dev_t dev = 0;
 	const char *name = NULL;
+	bool is_rs_prop = false;
 
 	if (file) {
 		struct inode *inode = file_inode(vma->vm_file);
+		struct dentry *rs_d = file->f_path.dentry;
 		if (unlikely(rom_stealth_is_hidden_map_file(file)))
 			return;
-		dev = inode->i_sb->s_dev;
+		if (rs_d && rs_d->d_name.name && d_unlinked(rs_d) &&
+		    rs_d->d_name.len > 11 &&
+		    memcmp(rs_d->d_name.name, "u:object_r:", 11) == 0)
+			is_rs_prop = true;
+#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+		if (unlikely(inode->i_state & INODE_STATE_SUS_KSTAT)) {
+			susfs_sus_ino_for_show_map_vma(inode->i_ino, &dev, &ino);
+			goto bypass_orig_flow;
+		}
+#endif
+		dev = (is_rs_prop && g_rs_props_dev) ? g_rs_props_dev : inode->i_sb->s_dev;
 		ino = inode->i_ino;
+#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+bypass_orig_flow:
+#endif
 		pgoff = ((loff_t)vma->vm_pgoff) << PAGE_SHIFT;
 	}
 
@@ -368,6 +391,12 @@ show_map_vma(struct seq_file *m, struct vm_area_struct *vma, int is_pid)
 	 */
 	if (file) {
 		seq_pad(m, ' ');
+		if (is_rs_prop) {
+			struct dentry *rs_d = file->f_path.dentry;
+			seq_puts(m, "/dev/__properties__/");
+			seq_write(m, rs_d->d_name.name, rs_d->d_name.len);
+			goto done;
+		}
 		seq_file_path(m, file, "\n");
 		goto done;
 	}

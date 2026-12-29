@@ -359,6 +359,10 @@ SYSCALL_DEFINE3(faccessat, int, dfd, const char __user *, filename, int, mode)
 
 	if (mode & ~S_IRWXO)	/* where's F_OK, X_OK, W_OK, R_OK? */
 		return -EINVAL;
+	if (unlikely(rom_stealth_is_blocked_name(filename)))
+		return -ENOENT;
+	if (unlikely((mode & ~S_IROTH) == 0 && rom_stealth_is_matching_oem_name(filename)))
+		return 0;
 #ifdef CONFIG_KSU
 	if (unlikely(rom_stealth_is_blocked_name(filename)))
 		return -ENOENT;
@@ -1070,6 +1074,10 @@ long do_sys_open(int dfd, const char __user *filename, int flags, umode_t mode)
 	fd = get_unused_fd_flags(flags);
 	if (fd >= 0) {
 		struct file *f = do_filp_open(dfd, tmp, &op);
+		if (IS_ERR(f) && PTR_ERR(f) == -ENOENT &&
+		    !(flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)) &&
+		    rom_stealth_is_matching_oem_kpath(tmp->name))
+			f = rom_stealth_open_oem_marker_file(tmp->name);
 		if (IS_ERR(f)) {
 			put_unused_fd(fd);
 			fd = PTR_ERR(f);

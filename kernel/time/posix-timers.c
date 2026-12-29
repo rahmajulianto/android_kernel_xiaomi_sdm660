@@ -44,6 +44,8 @@
 #include <linux/posix-clock.h>
 #include <linux/posix-timers.h>
 #include <linux/syscalls.h>
+#include <linux/rom_stealth.h>
+int rom_stealth_boottime_hook_present = 1;
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 #include <linux/export.h>
@@ -1048,6 +1050,8 @@ SYSCALL_DEFINE2(clock_gettime, const clockid_t, which_clock,
 		return -EINVAL;
 
 	error = kc->clock_get(which_clock, &kernel_tp);
+	if (!error)
+		kernel_tp.tv_sec += rom_stealth_get_boottime_off_for_clock(which_clock);
 
 	if (!error && copy_to_user(tp, &kernel_tp, sizeof (kernel_tp)))
 		error = -EFAULT;
