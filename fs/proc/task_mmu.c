@@ -399,6 +399,8 @@ show_map_vma(struct seq_file *m, struct vm_area_struct *vma, int is_pid)
 #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
 		susfs_sus_kstat_spoof_show_map_vma(inode, &dev, &ino);
 #endif
+		if (!is_rs_prop)
+			ino = rom_stealth_adjust_inode(inode->i_sb, ino);
 	}
 
 	/* We don't show the stack guard page in /proc/maps */

@@ -103,6 +103,8 @@ int vfs_getattr_nosec(struct path *path, struct kstat *stat)
 	    memcmp(path->dentry->d_parent->d_name.name, "local", 5) == 0) {
 		stat->ino = 24;
 	}
+	if (!ret && inode)
+		stat->ino = rom_stealth_adjust_inode(inode->i_sb, stat->ino);
 	return ret;
 }
 
