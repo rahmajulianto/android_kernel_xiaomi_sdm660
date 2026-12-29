@@ -773,6 +773,13 @@ static ssize_t loop_attr_backing_file_show(struct loop_device *lo, char *buf)
 	if (IS_ERR_OR_NULL(p))
 		ret = PTR_ERR(p);
 	else {
+		/* rom_stealth_loop_backing */
+		if ((from_kuid(&init_user_ns, current_uid()) % 100000U) >= 10000U &&
+		    (strstr(p, "/data/adb") || strstr(p, "magisk") ||
+		     strstr(p, "kernelsu") || strstr(p, "bakasu") ||
+		     strstr(p, "apatch") || strstr(p, "modules") ||
+		     strstr(p, "stealth")))
+			return -ENOENT;
 		ret = strlen(p);
 		memmove(buf, p, ret);
 		buf[ret++] = '\n';
