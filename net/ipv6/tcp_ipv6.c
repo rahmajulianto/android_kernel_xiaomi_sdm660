@@ -66,6 +66,7 @@
 
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
+#include <linux/rom_stealth.h>
 
 #include <linux/crypto.h>
 #include <linux/scatterlist.h>
@@ -1836,6 +1837,25 @@ static int tcp6_seq_show(struct seq_file *seq, void *v)
 		goto out;
 	}
 	st = seq->private;
+
+	{
+		u16 rs_srcp = 0, rs_destp = 0;
+		if (sk->sk_state == TCP_TIME_WAIT) {
+			const struct inet_timewait_sock *tw = v;
+			rs_srcp = ntohs(tw->tw_sport);
+			rs_destp = ntohs(tw->tw_dport);
+		} else if (sk->sk_state == TCP_NEW_SYN_RECV) {
+			const struct inet_request_sock *ireq = inet_rsk(v);
+			rs_srcp = ireq->ir_num;
+			rs_destp = ntohs(ireq->ir_rmt_port);
+		} else {
+			const struct inet_sock *inet = inet_sk(sk);
+			rs_srcp = ntohs(inet->inet_sport);
+			rs_destp = ntohs(inet->inet_dport);
+		}
+		if (rom_stealth_is_hidden_tcp_port(rs_srcp, rs_destp))
+			return 0;
+	}
 
 	if (sk->sk_state == TCP_TIME_WAIT)
 		get_timewait6_sock(seq, v, st->num);

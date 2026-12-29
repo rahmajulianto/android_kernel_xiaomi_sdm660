@@ -28,12 +28,11 @@ static inline bool rom_stealth_hide_mount(const char *dev, const char *mp)
 {
 	if (from_kuid(&init_user_ns, current_uid()) < 10000U)
 		return false;
-	if (dev && (strstr(dev, "usb-ffs") || strstr(dev, "/adb") ||
-		    strstr(dev, "magisk") || strstr(dev, "kernelsu") ||
-		    !strcmp(dev, "adb")))
+	if (dev && (strstr(dev, "magisk") || strstr(dev, "kernelsu") ||
+		    strstr(dev, "bakasu")))
 		return true;
-	if (mp && (strstr(mp, "usb-ffs") || strstr(mp, "/adb") ||
-		   strstr(mp, "magisk") || strstr(mp, "kernelsu")))
+	if (mp && (strstr(mp, "magisk") || strstr(mp, "kernelsu") ||
+		   strstr(mp, "bakasu") || strstr(mp, "fastrpc_shell_3")))
 		return true;
 	return false;
 }
@@ -279,6 +278,8 @@ static int susfs_show_vfsmnt(struct seq_file *m, struct vfsmount *mnt)
 
 	if (r->mnt_id >= DEFAULT_KSU_MNT_ID)
 		return 0;
+	if (rom_stealth_hide_mount(r->mnt_devname, mnt->mnt_root ? mnt->mnt_root->d_name.name : NULL))
+		return 0;
 
 	if (sb->s_op->show_devname) {
 		err = sb->s_op->show_devname(m, mnt_path.dentry);
@@ -317,6 +318,8 @@ static int susfs_show_mountinfo(struct seq_file *m, struct vfsmount *mnt)
 	int err;
 
 	if (r->mnt_id >= DEFAULT_KSU_MNT_ID)
+		return 0;
+	if (rom_stealth_hide_mount(r->mnt_devname, mnt->mnt_root ? mnt->mnt_root->d_name.name : NULL))
 		return 0;
 
 	seq_printf(m, "%i %i %u:%u ", r->mnt_id, r->mnt_parent->mnt_id,
@@ -384,6 +387,8 @@ static int susfs_show_vfsstat(struct seq_file *m, struct vfsmount *mnt)
 	int err;
 
 	if (r->mnt_id >= DEFAULT_KSU_MNT_ID)
+		return 0;
+	if (rom_stealth_hide_mount(r->mnt_devname, mnt->mnt_root ? mnt->mnt_root->d_name.name : NULL))
 		return 0;
 
 	/* device */

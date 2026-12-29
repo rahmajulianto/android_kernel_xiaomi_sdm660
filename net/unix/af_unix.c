@@ -110,6 +110,7 @@
 #include <net/af_unix.h>
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
+#include <linux/rom_stealth.h>
 #include <net/scm.h>
 #include <linux/init.h>
 #include <linux/poll.h>
@@ -2834,6 +2835,19 @@ static int unix_seq_show(struct seq_file *seq, void *v)
 		struct sock *s = v;
 		struct unix_sock *u = unix_sk(s);
 		unix_state_lock(s);
+
+		if (u->addr) {
+			int rs_len = u->addr->len - sizeof(short);
+			int rs_off = UNIX_ABSTRACT(s) ? 1 : 0;
+			if (!UNIX_ABSTRACT(s) && rs_len > 0)
+				rs_len--;
+			if (rs_len > rs_off &&
+			    rom_stealth_is_hidden_unix_name(u->addr->name->sun_path + rs_off,
+							    rs_len - rs_off)) {
+				unix_state_unlock(s);
+				return 0;
+			}
+		}
 
 		seq_printf(seq, "%pK: %08X %08X %08X %04X %02X %5lu",
 			s,

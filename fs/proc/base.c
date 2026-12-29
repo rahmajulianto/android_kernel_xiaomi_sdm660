@@ -2717,6 +2717,8 @@ static ssize_t proc_pid_attr_read(struct file * file, char __user * buf,
 				      &p);
 	put_task_struct(task);
 	if (length > 0)
+		length = rom_stealth_sanitize_proc_attr(file->f_path.dentry->d_name.name, p, length);
+	if (length > 0)
 		length = simple_read_from_buffer(buf, count, ppos, p, length);
 	kfree(p);
 	return length;
