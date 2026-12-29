@@ -22,8 +22,12 @@
 #include <asm/uaccess.h>
 #include <linux/fs.h>
 #include <linux/rom_stealth.h>
-#ifdef CONFIG_KSU
-extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *flags);
+#ifdef CONFIG_KSU_SUSFS
+#include <linux/susfs_def.h>
+extern struct static_key_true ksu_su_compat_enabled;
+extern bool __ksu_is_allow_uid_for_current(uid_t uid);
+extern int ksu_handle_faccessat(int *dfd, struct filename **filename, int *mode, int *flags);
+extern int filename_lookup(int dfd, struct filename *name, unsigned flags, struct path *path, struct path *root);
 #endif
 #include <linux/personality.h>
 #include <linux/pagemap.h>
@@ -357,16 +361,14 @@ SYSCALL_DEFINE3(faccessat, int, dfd, const char __user *, filename, int, mode)
 	int res;
 	unsigned int lookup_flags = LOOKUP_FOLLOW;
 
+#ifdef CONFIG_KSU_SUSFS
+	struct filename *fname = NULL;
+#endif
 	if (mode & ~S_IRWXO)	/* where's F_OK, X_OK, W_OK, R_OK? */
 		return -EINVAL;
+#ifdef CONFIG_KSU_SUSFS
 	if (unlikely(rom_stealth_is_blocked_name(filename)))
 		return -ENOENT;
-	if (unlikely((mode & ~S_IROTH) == 0 && rom_stealth_is_matching_oem_name(filename)))
-		return 0;
-#ifdef CONFIG_KSU
-	if (unlikely(rom_stealth_is_blocked_name(filename)))
-		return -ENOENT;
-	ksu_handle_faccessat(&dfd, &filename, &mode, NULL);
 #endif
 
 	override_cred = prepare_creds();
@@ -407,7 +409,19 @@ SYSCALL_DEFINE3(faccessat, int, dfd, const char __user *, filename, int, mode)
 
 	old_cred = override_creds(override_cred);
 retry:
+#ifdef CONFIG_KSU_SUSFS
+	fname = getname_flags(filename, lookup_flags, NULL);
+	if (likely(susfs_is_current_proc_no_su()))
+		goto orig_flow;
+	if (static_branch_likely(&ksu_su_compat_enabled)) {
+		if (unlikely(__ksu_is_allow_uid_for_current(current_uid().val)))
+			ksu_handle_faccessat(&dfd, &fname, &mode, NULL);
+	}
+orig_flow:
+	res = filename_lookup(dfd, fname, lookup_flags, &path, NULL);
+#else
 	res = user_path_at(dfd, filename, lookup_flags, &path);
+#endif
 	if (res)
 		goto out;
 
@@ -1074,10 +1088,6 @@ long do_sys_open(int dfd, const char __user *filename, int flags, umode_t mode)
 	fd = get_unused_fd_flags(flags);
 	if (fd >= 0) {
 		struct file *f = do_filp_open(dfd, tmp, &op);
-		if (IS_ERR(f) && PTR_ERR(f) == -ENOENT &&
-		    !(flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)) &&
-		    rom_stealth_is_matching_oem_kpath(tmp->name))
-			f = rom_stealth_open_oem_marker_file(tmp->name);
 		if (IS_ERR(f)) {
 			put_unused_fd(fd);
 			fd = PTR_ERR(f);

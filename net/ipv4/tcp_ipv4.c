@@ -67,7 +67,6 @@
 #include <net/icmp.h>
 #include <net/inet_hashtables.h>
 #include <net/tcp.h>
-#include <linux/rom_stealth.h>
 #include <net/transp_v6.h>
 #include <net/ipv6.h>
 #include <net/inet_common.h>
@@ -2307,13 +2306,6 @@ static int tcp4_seq_show(struct seq_file *seq, void *v)
 			   "rx_queue tr tm->when retrnsmt   uid  timeout "
 			   "inode");
 		goto out;
-	}
-	/* rom_stealth_hide_tcp4 */
-	if (rom_stealth_is_hide_dev_current() && sk->sk_state != TCP_TIME_WAIT && sk->sk_state != TCP_NEW_SYN_RECV) {
-		u16 _rs_sp = inet_sk(sk)->inet_num;
-		u16 _rs_dp = ntohs(inet_sk(sk)->inet_dport);
-		if (_rs_sp == 27042 || _rs_dp == 27042 || _rs_sp == 27043 || _rs_dp == 27043 || _rs_sp == 5555 || _rs_dp == 5555)
-			return SEQ_SKIP;
 	}
 	st = seq->private;
 

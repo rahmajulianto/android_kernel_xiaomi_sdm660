@@ -44,22 +44,9 @@ static int transive_to_domain(const char *domain, struct cred *cred, bool clear_
         pr_err("tsec == NULL!\n");
         return -1;
     }
-    if (cached_su_sid != 0 &&
-        (!domain || !domain[0] ||
-         strcmp(domain, KERNEL_SU_CONTEXT) == 0 ||
-         strcmp(domain, "u:r:su:s0") == 0)) {
-        sid = cached_su_sid;
-        error = 0;
-    } else {
-        error = security_secctx_to_secid(domain, strlen(domain), &sid);
-        if (error) {
-            pr_err("security_secctx_to_secid %s -> sid: %d, error: %d (cached=%u)\n",
-                   domain ? domain : "(null)", sid, error, cached_su_sid);
-            if (cached_su_sid != 0) {
-                sid = cached_su_sid;
-                error = 0;
-            }
-        }
+    error = security_secctx_to_secid(domain, strlen(domain), &sid);
+    if (error) {
+        pr_info("security_secctx_to_secid %s -> sid: %d, error: %d\n", domain, sid, error);
     }
     if (!error) {
         tsec->sid = sid;

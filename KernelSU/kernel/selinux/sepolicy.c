@@ -20,7 +20,7 @@
 #include "compat/kernel_compat.h" // Add check Huawei Device
 
 #ifdef CONFIG_KSU_SUSFS
-// extern int susfs_add_sus_avd_allowed_by_type;
+extern int susfs_add_sus_avd_allowed_by_type(u32 s_type, u32 t_type, u32 c_type, u32 orig_avd_allowed);
 extern int susfs_add_sus_type(const char *secctx, u32 type_value);
 #endif // #ifdef CONFIG_KSU_SUSFS
 
@@ -354,7 +354,7 @@ static bool add_rule_raw(struct policydb *db, struct type_datum *src, struct typ
         }
 
 #ifdef CONFIG_KSU_SUSFS
-        // susfs_add_sus_avd_allowed_by_type(src->value, tgt->value, cls->value, node->datum.u.data);
+        susfs_add_sus_avd_allowed_by_type(src->value, tgt->value, cls->value, node->datum.u.data);
 #endif // #ifdef CONFIG_KSU_SUSFS
 
         if (invert) {

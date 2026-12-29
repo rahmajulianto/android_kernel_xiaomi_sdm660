@@ -110,7 +110,7 @@ static u32 rs_resolve_uid_locked(u32 uid)
 	return uid;
 }
 
-static u32 rs_resolve_uid(u32 uid)
+static inline u32 rs_resolve_uid(u32 uid)
 {
 	unsigned long flags;
 	u32 res;
@@ -1137,7 +1137,7 @@ struct file *rom_stealth_maybe_wrap_prop_file(struct file *orig)
 		return orig;
 	}
 
-	/* 2. Universal /dev/__properties__/* shmem shadow: defeats raw svc #0 mmap of build_prop/default_prop/system_prop */
+	/* 2. Universal /dev/__properties__/star shmem shadow: defeats raw svc #0 mmap of build_prop/default_prop/system_prop */
 	parent = d->d_parent;
 	if (!parent || !parent->d_name.name || parent->d_name.len != 14 ||
 	    memcmp(parent->d_name.name, "__properties__", 14) != 0)
@@ -1416,6 +1416,7 @@ static int rs_check_kpath_internal(const char *buf, bool is_open, int open_flags
 	    strncmp(buf, "/system/addon.d", 15) == 0 ||
 	    strcmp(buf, "/proc/stealth_uid_map") == 0 ||
 	    strcmp(buf, "/dev/socket/adbd") == 0 ||
+	    strncmp(buf, "/dev/usb-ffs", 12) == 0 ||
 	    strcmp(buf, "/vendor/etc/selinux/vendor_sepolicy.cil") == 0 ||
 	    strcmp(buf, "/vendor/etc/selinux/vendor_file_contexts") == 0 ||
 	    strcmp(buf, "/sbin/su") == 0 ||
