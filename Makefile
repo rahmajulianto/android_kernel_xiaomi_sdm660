@@ -4,6 +4,9 @@ SUBLEVEL = 302
 EXTRAVERSION =
 NAME = Blurry Fish Butt
 
+export KBUILD_BUILD_USER ?= builder
+export KBUILD_BUILD_HOST ?= localhost
+
 # *DOCUMENTATION*
 # To see a list of typical targets execute "make help"
 # More info can be located in ./README
