@@ -1,143 +1,63 @@
+#include <asm/barrier.h>
 #include <linux/init.h>
+#include <linux/moduleparam.h>
 #include <linux/slab.h>
+#include <linux/smp.h>
 #include <linux/string.h>
 
-#ifdef CONFIG_KSU_TRACEPOINT_HOOK
-#include "hook/syscall_hook.h"
-#endif
 #include "feature/module_blacklist.h"
 #include "infra/symbol_resolver.h"
 #include "klog.h" // IWYU pragma: keep
 
-#if defined(KSU_COMPAT_HAS_INSMOD_HOOK) || defined(CONFIG_KSU_TRACEPOINT_HOOK)
-static char *blacklist = NULL;
-static char *orig_blacklist = NULL;
-static char **kernel_module_blacklist = NULL;
+// Use the native module loader blacklist, without adding syscall hooks.
+// Static storage is required because built-in params may precede slab init.
+// Developer only: EPERM is fatal to first stage init for modules listed in
+// modules.load / modules.load.recovery but absent from modules.blocklist.
+static char block_modules[256];
 
-// workaround https://cs.android.com/android/platform/superproject/+/android-latest-release:system/core/libmodprobe/utils.cpp;l=73
-// userspace will throw error when ret != 0
-// Android using __NR_finit_module, so we should hook this syscall
-//
-// https://github.com/tiann/KernelSU/blob/8948025de525cbf1ee03a895505a0a79ec283a7f/userspace/ksuinit/src/lib.rs#L365
-// https://github.com/bytecodealliance/rustix/blob/287214b889865d8e1406a0ee71cc409b6f6191c8/src/system.rs#L265
-// https://github.com/bytecodealliance/rustix/blob/1e2954a46ecffa6b30426ad7b1833b226530dcf4/src/backend/libc/system/syscalls.rs#L125
-// ksuinit using __NR_init_module, so we also need hook this syscall
-
-// this just for hook check, in fact we can directly inline for perf opt, but..
-void ksu_handle_init_module(int *result)
+static int block_modules_param_set(const char *val, const struct kernel_param *kp)
 {
-    if (*result == -EPERM)
-        *result = 0;
+    if (!val || !val[0])
+        return 0;
+    if (strscpy(block_modules, val, sizeof(block_modules)) < 0)
+        pr_err("module_blacklist: list truncated; some modules will not be blocked\n");
+    return 0;
 }
 
-void ksu_handle_finit_module(int *result)
+static const struct kernel_param_ops block_modules_param_ops = {
+    .flags = KERNEL_PARAM_OPS_FL_NOARG,
+    .set = block_modules_param_set,
+};
+module_param_cb(block_modules, &block_modules_param_ops, NULL, 0);
+
+void __init ksu_module_blacklist_init(void)
 {
-    if (*result == -EPERM)
-        *result = 0;
-}
-
-#ifdef CONFIG_KSU_TRACEPOINT_HOOK
-static long (*orig_sys_init_module)(const struct pt_regs *regs);
-static long ksu_sys_init_module(const struct pt_regs *regs)
-{
-    int ret = orig_sys_init_module(regs);
-
-    ksu_handle_init_module(&ret);
-
-    return ret;
-}
-
-static long (*orig_sys_finit_module)(const struct pt_regs *regs);
-static long ksu_sys_finit_module(const struct pt_regs *regs)
-{
-    int ret = orig_sys_finit_module(regs);
-
-    ksu_handle_finit_module(&ret);
-
-    return ret;
-}
-#endif
-
-void __init ksu_module_blacklist_init(const char *modules)
-{
+    char **native_blacklist;
     const char *existing;
-    const char *extra = "";
-    char *name;
-    size_t existing_len;
+    char *merged;
 
-#ifndef MODULE
-    extra = modules[0] ? ",kernelsu" : "kernelsu";
-#endif
-    if (!modules[0] && !extra[0])
+    if (!block_modules[0])
         return;
-
-    kernel_module_blacklist = (char **)find_kernel_symbol_exact("module_blacklist");
-    if (!kernel_module_blacklist) {
-        pr_warn("module_blacklist: kernel symbol not found, skipping blocked modules\n");
+    native_blacklist = (char **)find_kernel_symbol_exact("module_blacklist");
+    if (!native_blacklist) {
+        pr_warn("module_blacklist: symbol not found, cannot block modules\n");
         return;
     }
-
-    existing = *kernel_module_blacklist;
-    existing_len = existing ? strlen(existing) : 0;
-    blacklist =
-        kasprintf(GFP_KERNEL, "%s%s%s%s", existing_len ? existing : "", existing_len ? "," : "", modules, extra);
-    if (!blacklist) {
+    existing = *native_blacklist;
+    merged =
+        kasprintf(GFP_KERNEL, "%s%s%s", existing ? existing : "", existing && existing[0] ? "," : "", block_modules);
+    if (!merged) {
         pr_err("module_blacklist: cannot allocate blacklist\n");
         return;
     }
-
-    *kernel_module_blacklist = blacklist;
-    orig_blacklist = (char *)existing;
-    pr_info("module_blacklist: blocked modules: %s\n", blacklist);
-
-#ifdef CONFIG_KSU_TRACEPOINT_HOOK
-    ksu_syscall_table_hook(__NR_init_module, ksu_sys_init_module, &orig_sys_init_module);
-    ksu_syscall_table_hook(__NR_finit_module, ksu_sys_finit_module, &orig_sys_finit_module);
-    pr_info("module_blacklist: syscall hooked\n");
-#endif
+    smp_store_release(native_blacklist, merged);
+    kick_all_cpus_sync();
+    pr_info("module_blacklist: blocking modules: %s\n", merged);
 }
 
-void __exit ksu_module_blacklist_exit()
+void __exit ksu_module_blacklist_exit(void)
 {
-    const char *existing;
-
-    if (kernel_module_blacklist == NULL) {
-        // that's mean no modules got block
-        return;
-    }
-
-#ifdef CONFIG_KSU_TRACEPOINT_HOOK
-    ksu_syscall_table_unhook(__NR_init_module);
-    ksu_syscall_table_unhook(__NR_finit_module);
-
-    pr_info("module_blacklist: syscall unhooked!\n");
-#endif
-
-    if (blacklist == NULL) {
-        pr_warn("module_blacklist: blacklist ptr not init, skip kfree and revert changes!\n");
-        return;
-    }
-
-    existing = *kernel_module_blacklist;
-
-    if (existing != blacklist) {
-        pr_warn("module_blacklist: looks module_blacklist changed by other, skip kfree and revert changes!\n");
-        return;
-    }
-
-    *kernel_module_blacklist = orig_blacklist;
-    kfree(blacklist); // kasprintf alloc
-
-    pr_info("module_blacklist: blacklist reverted and memory freed!\n");
+    // Keep the merged heap allocation installed for the remainder of this boot.
+    // The native reader is lockless: restoring a possibly NULL pointer or
+    // freeing the string can race a module load. Nothing points into our module.
 }
-#else
-void __init ksu_module_blacklist_init(const char *modules)
-{
-    // nothing to do
-}
-
-void __exit ksu_module_blacklist_exit()
-{
-    // nothing to do
-}
-#endif

@@ -1,4 +1,5 @@
 #include "linux/printk.h"
+#include <linux/module.h>
 #include <linux/kprobes.h>
 #include <linux/tracepoint.h>
 #include <asm/syscall.h>
@@ -7,13 +8,8 @@
 #include <trace/events/syscalls.h>
 
 #include <linux/version.h>
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)
 #include <linux/sched/task_stack.h>
-#endif
 #include <linux/compat.h>
-
-#include "compat/kernel_compat.h"
-#include "compat/syscall_no.h"
 
 #include "arch.h"
 #include "infra/symbol_resolver.h"
@@ -28,6 +24,23 @@
 #include "hook/riscv64/syscall_regs.h"
 #endif
 
+#ifdef MODULE
+static bool syscall_redirects_pinned_module;
+#endif
+
+bool ksu_syscall_redirect_pin_module(void)
+{
+#ifdef MODULE
+    if (READ_ONCE(syscall_redirects_pinned_module))
+        return true;
+    if (!try_module_get(THIS_MODULE))
+        return false;
+    WRITE_ONCE(syscall_redirects_pinned_module, true);
+    pr_info("hook_manager: hot unload disabled after first syscall redirect\n");
+#endif
+    return true;
+}
+
 #if defined(CONFIG_HAVE_SYSCALL_TRACEPOINTS) && defined(CONFIG_TRACEPOINTS)
 // sys_enter handler: redirect hooked syscalls to the dispatcher
 static void ksu_sys_enter_handler(void *data, struct pt_regs *regs, long id)
@@ -35,20 +48,12 @@ static void ksu_sys_enter_handler(void *data, struct pt_regs *regs, long id)
     if (!ksu_task_marked(current))
         return;
 
-#ifdef CONFIG_COMPAT
-    if (unlikely(ksu_is_compat_task())) {
-#if defined(__aarch64__)
-        if (ksu_compat_dispatcher_nr >= 0 && ksu_has_compat_syscall_hook(id)) {
-            struct pt_regs *current_regs = task_pt_regs(current);
-
-            /* AArch32 passes the syscall number in r7. Leave x8 untouched. */
-            PT_REGS_ORIG_SYSCALL(current_regs) = (u32)id;
-            current_regs->syscallno = ksu_compat_dispatcher_nr;
-        }
+#if defined(__x86_64__)
+    if (unlikely(in_compat_syscall()))
+#elif defined(__aarch64__) || defined(__riscv)
+    if (unlikely(is_compat_task()))
 #endif
         return;
-    }
-#endif
 
     if (ksu_dispatcher_nr < 0)
         return;
@@ -56,6 +61,8 @@ static void ksu_sys_enter_handler(void *data, struct pt_regs *regs, long id)
     if (ksu_has_syscall_hook(id)) {
         struct pt_regs *current_regs = task_pt_regs(current);
 
+        if (!ksu_syscall_redirect_pin_module())
+            return;
 #if defined(__x86_64__)
         // Stash the original syscall number in ax.
         // We use ax because it currently just holds -ENOSYS and is safe to overwrite.
@@ -111,8 +118,7 @@ static void update_marker_mode_locked(void)
 
 static int tp_change_begin(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
-    // The probed kernel function takes a native pointer even for an AArch32 caller.
-    struct tracepoint *tp = (struct tracepoint *)PT_REGS_NATIVE_PARM1(regs);
+    struct tracepoint *tp = (struct tracepoint *)PT_REGS_PARM1(regs);
     unsigned long flags;
 
     if (tp != &__tracepoint_sys_enter && tp != &__tracepoint_sys_exit)
@@ -228,7 +234,7 @@ static inline void remove_tp_probes(void)
 }
 #endif
 
-static void __init ksu_register_sys_enter(void)
+static int __init ksu_register_sys_enter(void)
 {
     int ret;
 
@@ -239,40 +245,55 @@ static void __init ksu_register_sys_enter(void)
         pr_err("hook_manager: failed to register sys_enter tracepoint: %d\n", ret);
         remove_tp_probes();
         ksu_unmark_all_process();
-        return;
+        return ret;
     }
 
     sys_enter_registered = true;
     start_tp_tracking();
     pr_info("hook_manager: sys_enter tracepoint registered\n");
+    return 0;
 }
 #endif
 
-void __init ksu_syscall_hook_manager_init(void)
+int __init ksu_syscall_hook_manager_init(void)
 {
+    int ret = 0;
+    int err;
     pr_info("hook_manager: ksu_hook_manager_init called\n");
 
-    // Register syscall hooks via dispatcher
-    ksu_register_syscall_hook(__NR_setresuid, ksu_hook_setresuid);
-    ksu_register_syscall_hook(__NR_execve, ksu_hook_execve);
-    ksu_register_syscall_hook(__NR_execveat, ksu_hook_execveat);
-    ksu_register_syscall_hook(__NR_newfstatat, ksu_hook_newfstatat);
-    ksu_register_syscall_hook(__NR_faccessat, ksu_hook_faccessat);
+    if (!ksu_syscall_table || ksu_dispatcher_nr < 0) {
+        pr_err("hook_manager: syscall dispatcher is unavailable\n");
+        return -ENOENT;
+    }
 
-#if defined(CONFIG_COMPAT) && defined(__aarch64__)
-    ksu_register_compat_syscall_hook(ksu_get_compat_syscall_no(setresuid32), ksu_hook_setresuid);
-    ksu_register_compat_syscall_hook(ksu_get_compat_syscall_no(execve), ksu_hook_execve);
-    ksu_register_compat_syscall_hook(ksu_get_compat_syscall_no(execveat), ksu_hook_execveat);
-    ksu_register_compat_syscall_hook(ksu_get_compat_syscall_no(fstatat64), ksu_hook_newfstatat);
-    ksu_register_compat_syscall_hook(ksu_get_compat_syscall_no(faccessat), ksu_hook_faccessat);
+    // Register syscall hooks via dispatcher
+#ifndef CONFIG_KSU_SUSFS
+    err = ksu_register_syscall_hook(__NR_setresuid, ksu_hook_setresuid);
+    if (err)
+        ret = err;
 #endif
+    err = ksu_register_syscall_hook(__NR_execve, ksu_hook_execve);
+    if (err)
+        ret = err;
+    err = ksu_register_syscall_hook(__NR_execveat, ksu_hook_execveat);
+    if (err)
+        ret = err;
+    err = ksu_register_syscall_hook(__NR_newfstatat, ksu_hook_newfstatat);
+    if (err)
+        ret = err;
+    err = ksu_register_syscall_hook(__NR_faccessat, ksu_hook_faccessat);
+    if (err)
+        ret = err;
 
 #if defined(CONFIG_HAVE_SYSCALL_TRACEPOINTS) && defined(CONFIG_TRACEPOINTS)
-    ksu_register_sys_enter();
+    err = ksu_register_sys_enter();
+    if (err)
+        ret = err;
 #endif
 
     ksu_setuid_hook_init();
     ksu_sucompat_init();
+    return ret;
 }
 
 void __exit ksu_syscall_hook_manager_exit(void)
@@ -288,19 +309,13 @@ void __exit ksu_syscall_hook_manager_exit(void)
     }
 #endif
 
+#ifndef CONFIG_KSU_SUSFS
     ksu_unregister_syscall_hook(__NR_setresuid);
+#endif
     ksu_unregister_syscall_hook(__NR_execve);
     ksu_unregister_syscall_hook(__NR_execveat);
     ksu_unregister_syscall_hook(__NR_newfstatat);
     ksu_unregister_syscall_hook(__NR_faccessat);
-
-#if defined(CONFIG_COMPAT) && defined(__aarch64__)
-    ksu_unregister_compat_syscall_hook(ksu_get_compat_syscall_no(setresuid32));
-    ksu_unregister_compat_syscall_hook(ksu_get_compat_syscall_no(execve));
-    ksu_unregister_compat_syscall_hook(ksu_get_compat_syscall_no(execveat));
-    ksu_unregister_compat_syscall_hook(ksu_get_compat_syscall_no(fstatat64));
-    ksu_unregister_compat_syscall_hook(ksu_get_compat_syscall_no(faccessat));
-#endif
 
     ksu_syscall_hook_exit();
 

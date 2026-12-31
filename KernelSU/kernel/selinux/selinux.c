@@ -44,7 +44,13 @@ static int transive_to_domain(const char *domain, struct cred *cred, bool clear_
         pr_err("tsec == NULL!\n");
         return -1;
     }
-    error = security_secctx_to_secid(domain, strlen(domain), &sid);
+    // ponytail: only the ksu domain is cached; cache others if app-UID callers need them
+    if (cached_su_sid && !strcmp(domain, KERNEL_SU_CONTEXT)) {
+        sid = cached_su_sid;
+        error = 0;
+    } else {
+        error = security_secctx_to_secid(domain, strlen(domain), &sid);
+    }
     if (error) {
         pr_info("security_secctx_to_secid %s -> sid: %d, error: %d\n", domain, sid, error);
     }
@@ -184,6 +190,9 @@ void cache_sid(void)
     }
 
     susfs_ksu_sid = cached_su_sid;
+    susfs_init_sid = cached_init_sid;
+    susfs_zygote_sid = cached_zygote_sid;
+    susfs_zygote_next_sid = cached_zygote_next_sid;
 #endif
 }
 
@@ -322,3 +331,37 @@ void escape_to_root_for_adb_root(void)
     }
     commit_creds(cred);
 }
+
+#ifdef CONFIG_KSU_SUSFS
+u32 susfs_init_sid __read_mostly = 0;
+u32 susfs_zygote_sid __read_mostly = 0;
+u32 susfs_zygote_next_sid __read_mostly = 0;
+
+bool susfs_is_sid_equal(const struct cred *cred, u32 sid2)
+{
+    const struct ksu_task_security_struct *tsec;
+    if (!cred)
+        return false;
+    tsec = selinux_cred(cred);
+    return tsec && tsec->sid == sid2;
+}
+
+void susfs_set_batch_sid(void)
+{
+    susfs_zygote_sid = susfs_get_sid_from_name(ZYGOTE_CONTEXT);
+    susfs_zygote_next_sid = susfs_get_sid_from_name("u:r:zygote_next:s0");
+    susfs_ksu_sid = susfs_get_sid_from_name(KERNEL_SU_CONTEXT);
+    susfs_init_sid = susfs_get_sid_from_name(INIT_CONTEXT);
+    susfs_priv_app_sid = susfs_get_sid_from_name("u:r:priv_app:s0:c512,c768");
+}
+
+bool susfs_is_current_zygote_next_domain(void)
+{
+    return susfs_zygote_next_sid && current_sid() == susfs_zygote_next_sid;
+}
+
+bool susfs_is_current_priv_app_domain(void)
+{
+    return susfs_priv_app_sid && current_sid() == susfs_priv_app_sid;
+}
+#endif

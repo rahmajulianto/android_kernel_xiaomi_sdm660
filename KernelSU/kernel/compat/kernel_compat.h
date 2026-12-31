@@ -375,7 +375,7 @@ static inline u64 ksu_ktime_get_ns(void)
 #endif
 
 // WARNING: no overflow safety!
-#ifndef struct_size
+#if !defined(struct_size) && !defined(KSU_COMPAT_HAS_OVERFLOW_H)
 #define struct_size(p, member, n) (sizeof(*(p)) + (n) * sizeof(*(p)->member))
 #endif
 
@@ -578,56 +578,7 @@ static void __user *userspace_stack_buffer(const void *d, size_t len)
 }
 #endif
 
-#define MAX_ARG_STRINGS 0x7FFFFFFF
-struct user_arg_ptr {
-#ifdef CONFIG_COMPAT
-    bool is_compat;
-#endif
-    union {
-        const char __user *const __user *native;
-#ifdef CONFIG_COMPAT
-        const compat_uptr_t __user *compat;
-#endif
-    } ptr;
-};
-
-static const char __user *get_user_arg_ptr(struct user_arg_ptr argv, int nr)
-{
-    const char __user *native;
-
-#ifdef CONFIG_COMPAT
-    if (unlikely(argv.is_compat)) {
-        compat_uptr_t compat;
-
-        if (get_user(compat, argv.ptr.compat + nr))
-            return ERR_PTR(-EFAULT);
-
-        return compat_ptr(compat);
-    }
-#endif
-
-    if (get_user(native, argv.ptr.native + nr))
-        return ERR_PTR(-EFAULT);
-
-    return native;
-}
-
-static struct user_arg_ptr ksu_take_user_argv(const char __user *const __user *argv_user)
-{
-    struct user_arg_ptr argv;
-
-#ifdef CONFIG_COMPAT
-    if (ksu_is_compat_task()) {
-        argv.is_compat = true;
-        argv.ptr.compat = (const compat_uptr_t __user *)argv_user;
-        return argv;
-    }
-
-    argv.is_compat = false;
-#endif
-    argv.ptr.native = argv_user;
-    return argv;
-}
+/* struct user_arg_ptr provided by FinaSU runtime/ksud.h */
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 18, 0) && !defined(KSU_COMPAT_HAS_AUDIT_CONTEXT)
 static inline struct audit_context *audit_context(void)
@@ -659,6 +610,113 @@ static inline u32 current_sid(void)
     const struct ksu_task_security_struct *tsec = selinux_cred(current_cred());
 
     return tsec->sid;
+}
+#endif
+
+
+/* --- FinaSU 4.4..4.18 Non-GKI additions --- */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 12, 0)
+#include <linux/slab.h>
+#include <linux/vmalloc.h>
+static inline void *ksu_compat_kvmalloc(size_t size, gfp_t flags)
+{
+    void *buf = NULL;
+    if (size == 0)
+        return NULL;
+    if (size <= (16 * PAGE_SIZE))
+        buf = kmalloc(size, flags | GFP_NOIO | __GFP_NOWARN);
+    if (!buf) {
+        if (flags & __GFP_ZERO)
+            buf = vzalloc(size);
+        else
+            buf = vmalloc(size);
+    }
+    return buf;
+}
+static inline void *ksu_compat_kvmalloc_array(size_t n, size_t size, gfp_t flags)
+{
+    if (size != 0 && n > SIZE_MAX / size)
+        return NULL;
+    return ksu_compat_kvmalloc(n * size, flags);
+}
+#ifndef kvmalloc
+#define kvmalloc(size, flags) ksu_compat_kvmalloc(size, flags)
+#endif
+#ifndef kvmalloc_array
+#define kvmalloc_array(n, size, flags) ksu_compat_kvmalloc_array(n, size, flags)
+#endif
+#ifndef kvzalloc
+#define kvzalloc(size, flags) ksu_compat_kvmalloc(size, (flags) | __GFP_ZERO)
+#endif
+#endif /* < 4.12 */
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 6, 0)
+#ifndef in_compat_syscall
+#ifdef CONFIG_COMPAT
+#define in_compat_syscall() is_compat_task()
+#else
+#define in_compat_syscall() (0)
+#endif
+#endif
+#endif /* < 4.6 */
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0) && !defined(KSU_OPTIONAL_STRNCPY)
+#ifndef strncpy_from_user_nofault
+#define strncpy_from_user_nofault ksu_strncpy_from_user_nofault
+#endif
+#endif
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0)
+static inline long copy_to_kernel_nofault(void *dst, const void *src, size_t size)
+{
+    return probe_kernel_write(dst, src, size);
+}
+#endif
+
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 16, 0)
+#ifndef __KSU_COMPAT_POLL_T
+#define __KSU_COMPAT_POLL_T
+typedef unsigned __bitwise __poll_t;
+#endif
+#endif
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 12, 0)
+#ifndef kvcalloc
+#define kvcalloc(n, size, flags) ksu_compat_kvmalloc_array(n, size, (flags) | __GFP_ZERO)
+#endif
+#endif
+
+#ifndef static_assert
+#define __ksu_static_assert(expr, msg, ...) _Static_assert(expr, msg)
+#define static_assert(expr, ...) __ksu_static_assert(expr, ##__VA_ARGS__, #expr)
+#endif
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0)
+static inline long copy_from_user_nofault(void *dst, const void __user *src, size_t size)
+{
+    long ret;
+    if (!ksu_access_ok(src, size))
+        return -EFAULT;
+    pagefault_disable();
+    ret = __copy_from_user_inatomic(dst, src, size);
+    pagefault_enable();
+    return ret ? -EFAULT : 0;
+}
+static inline long copy_to_user_nofault(void __user *dst, const void *src, size_t size)
+{
+    long ret;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 0, 0)
+    if (!access_ok(dst, size))
+        return -EFAULT;
+#else
+    if (!access_ok(VERIFY_WRITE, dst, size))
+        return -EFAULT;
+#endif
+    pagefault_disable();
+    ret = __copy_to_user_inatomic(dst, src, size);
+    pagefault_enable();
+    return ret ? -EFAULT : 0;
 }
 #endif
 

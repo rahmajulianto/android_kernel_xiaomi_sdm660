@@ -111,6 +111,7 @@ static inline void ksu_lock_sel_mutex_legacy(void)
     mutex_lock(&fsi->mutex);
 // 4.14-
 #else
+    if (!ksu_sel_mutex_ptr || !ksu_policy_rwlock_ptr || !latest_granting_ptr) { pr_err("selinux: uninitialized 4.4 pointers!\n"); return; }
     mutex_lock(ksu_sel_mutex_ptr);
 #endif
 }

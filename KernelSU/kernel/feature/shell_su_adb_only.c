@@ -10,13 +10,10 @@
 
 #include "klog.h" // IWYU pragma: keep
 
-#ifdef KSU_COMPAT_USE_STATIC_KEY
+// Apps running as shell must not inherit its root grant without an ADB session.
+// A KernelSU root ancestor also qualifies: it already has root privileges.
 static DEFINE_STATIC_KEY_FALSE(ksu_shell_su_adb_only);
-#else
-bool ksu_shell_su_adb_only __read_mostly = false;
-#endif
 
-// Deny instead of walking an unbounded chain of ancestors
 #define MAX_ANCESTOR_DEPTH 128
 
 static bool has_trusted_ancestor(void)
@@ -26,7 +23,7 @@ static bool has_trusted_ancestor(void)
     bool found = false;
 
     rcu_read_lock();
-    // Stop at init: orphans reparented to it are not attached to a session any more
+    // Stop at init: reparented orphans are no longer attached to a session.
     for (t = current; t->pid > 1 && depth < MAX_ANCESTOR_DEPTH; t = rcu_dereference(t->real_parent), depth++) {
         const struct cred *cred = __task_cred(t);
         if (is_adbd(cred) || is_task_ksu_domain(cred)) {
@@ -41,41 +38,26 @@ static bool has_trusted_ancestor(void)
 
 bool ksu_shell_su_allowed_for_current(void)
 {
-#ifdef KSU_COMPAT_USE_STATIC_KEY
     if (!static_branch_unlikely(&ksu_shell_su_adb_only)) {
         return true;
     }
-#else
-    if (!ksu_shell_su_adb_only) {
-        return true;
-    }
-#endif
-
     return has_trusted_ancestor();
 }
 
 static int shell_su_adb_only_feature_get(u64 *value)
 {
-#ifdef KSU_COMPAT_USE_STATIC_KEY
     *value = static_key_enabled(&ksu_shell_su_adb_only) ? 1 : 0;
-#else
-    *value = ksu_shell_su_adb_only ? 1 : 0;
-#endif
     return 0;
 }
 
 static int shell_su_adb_only_feature_set(u64 value)
 {
     bool enable = value != 0;
-#ifdef KSU_COMPAT_USE_STATIC_KEY
     if (enable) {
-        static_branch_enable(&ksu_shell_su_adb_only);
+        static_key_enable(&ksu_shell_su_adb_only.key);
     } else {
-        static_branch_disable(&ksu_shell_su_adb_only);
+        static_key_disable(&ksu_shell_su_adb_only.key);
     }
-#else
-    ksu_shell_su_adb_only = value;
-#endif
     pr_info("shell_su_adb_only: set to %d\n", enable);
     return 0;
 }

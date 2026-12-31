@@ -1,20 +1,15 @@
+#include "compat/kernel_compat.h"
 #include <linux/bsearch.h>
 #include <linux/kallsyms.h>
 #include <linux/module.h>
 #include <linux/mm.h>
-#include <linux/version.h>
-#include <linux/sched.h> // signal in lower kernel in sched.h
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 10, 0)
 #include <linux/sched/signal.h>
-#endif
 #include <linux/slab.h>
 #include <linux/sort.h>
 #include <linux/string.h>
-#include <linux/vmalloc.h>
+#include <linux/version.h>
 
-#include "klog.h" // IWYU pragma: keep
 #include "infra/symbol_resolver.h"
-#include "compat/kernel_compat.h"
 
 // https://github.com/torvalds/linux/commit/89245600941e4e0f87d77f60ee269b5e61ef4e49
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
@@ -55,7 +50,7 @@ static int (*kallsyms_on_each_match_symbol_fn)(int (*fn)(void *, unsigned long),
 static int find_kernel_symbol_exact_cb(void *data, unsigned long addr)
 {
     *(unsigned long *)data = addr;
-    return 0;
+    return 1;
 }
 #endif
 
@@ -190,7 +185,7 @@ struct ksu_batch_entry {
 };
 
 struct ksu_batch_ctx {
-    struct ksu_batch_entry *entries; // sorted by name
+    struct ksu_batch_entry *entries;
     u32 count;
     u32 remaining;
     char key[KSYM_NAME_LEN];
@@ -206,12 +201,6 @@ static int ksu_batch_key_cmp(const void *key, const void *elt)
     return strcmp(key, ((const struct ksu_batch_entry *)elt)->name);
 }
 
-/*
- * Match one kallsyms entry against the requested names. Same rule as
- * ksuinit's /proc/kallsyms walk: the kernel name is cut at the first '$',
- * else at ".llvm.", and the first match in kallsyms order wins.
- * Returns 1 to stop the walk once every name is resolved.
- */
 static int ksu_batch_match(struct ksu_batch_ctx *ctx, const char *name, unsigned long addr)
 {
     struct ksu_batch_entry *e, *end = ctx->entries + ctx->count;
@@ -238,7 +227,6 @@ static int ksu_batch_match(struct ksu_batch_ctx *ctx, const char *name, unsigned
     e = bsearch(key, ctx->entries, ctx->count, sizeof(*e), ksu_batch_key_cmp);
     if (!e)
         return 0;
-    // The same name may be requested more than once.
     while (e > ctx->entries && !strcmp(e[-1].name, key))
         e--;
     for (; e < end && !strcmp(e->name, key); e++) {
@@ -258,7 +246,6 @@ static int ksu_batch_cb(void *data, const char *name, unsigned long addr)
 #else
 static int ksu_batch_cb(void *data, const char *name, struct module *mod, unsigned long addr)
 {
-    // vmlinux symbols come first; like ksuinit, stop at module symbols.
     if (mod)
         return 1;
     return ksu_batch_match(data, name, addr);
@@ -266,14 +253,12 @@ static int ksu_batch_cb(void *data, const char *name, struct module *mod, unsign
 #endif
 
 #if HAVE_ON_EACH_MATCH_SYMBOL
-// Equal names are ordered by address, i.e. kallsyms order: keep the first.
 static int ksu_first_match_cb(void *data, unsigned long addr)
 {
     *(unsigned long *)data = addr;
     return 1;
 }
 
-// Indexed per-name lookups, which also strip ".llvm." where the kernel does.
 static __nocfi int ksu_batch_lookup_indexed(struct ksu_batch_ctx *ctx)
 {
     u32 i;
@@ -283,34 +268,23 @@ static __nocfi int ksu_batch_lookup_indexed(struct ksu_batch_ctx *ctx)
     for (i = 0; i < ctx->count && ctx->remaining; i++) {
         struct ksu_batch_entry *e = &ctx->entries[i];
 
+        if (fatal_signal_pending(current))
+            return -EINTR;
         if (e->addr)
             continue;
         kallsyms_on_each_match_symbol_fn(ksu_first_match_cb, e->name, &e->addr);
         if (!e->addr)
             continue;
         ctx->remaining--;
-        // Duplicate requests share the result.
         while (i + 1 < ctx->count && !strcmp(ctx->entries[i + 1].name, e->name)) {
             ctx->entries[++i].addr = e->addr;
             ctx->remaining--;
         }
-        if (fatal_signal_pending(current))
-            return -EINTR;
     }
     return 0;
 }
 #endif
 
-/*
- * Resolve @count kernel image symbols. NULL entries in @names are skipped.
- * @addrs[i] is 0 for names that do not resolve. Returns the number of
- * resolved names, or -errno.
- *
- * 6.1+ kernels index kallsyms by name, so names are looked up one by one
- * there; whatever that misses ('$' suffixes, ".llvm." on 6.12+, unknown
- * names) and every name on older kernels, where a lookup by name is a linear
- * scan, is resolved by a single kallsyms walk.
- */
 int __nocfi ksu_lookup_kernel_symbols(const char *const *names, unsigned long *addrs, u32 count)
 {
     struct ksu_batch_ctx *ctx;
@@ -320,7 +294,7 @@ int __nocfi ksu_lookup_kernel_symbols(const char *const *names, unsigned long *a
     ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
     if (!ctx)
         return -ENOMEM;
-    ctx->entries = vmalloc(count * sizeof(*ctx->entries));
+    ctx->entries = kvmalloc_array(count, sizeof(*ctx->entries), GFP_KERNEL);
     if (!ctx->entries) {
         kfree(ctx);
         return -ENOMEM;
@@ -349,7 +323,6 @@ int __nocfi ksu_lookup_kernel_symbols(const char *const *names, unsigned long *a
         if (kallsyms_on_each_symbol_fn) {
             ret = kallsyms_on_each_symbol_fn(ksu_batch_cb, ctx);
         } else {
-            // No kallsyms walker: fall back to exact per-name lookups.
             for (i = 0; i < n; i++) {
                 if (ctx->entries[i].addr)
                     continue;
@@ -375,7 +348,7 @@ int __nocfi ksu_lookup_kernel_symbols(const char *const *names, unsigned long *a
         }
     }
 
-    vfree(ctx->entries);
+    kvfree(ctx->entries);
     kfree(ctx);
     return ret;
 }
@@ -383,14 +356,13 @@ int __nocfi ksu_lookup_kernel_symbols(const char *const *names, unsigned long *a
 void __init ksu_init_symbol_resolver()
 {
 #if !ALWAYS_HAVE_ON_EACH_SYMBOL
-    kallsyms_on_each_symbol_fn = (void *)find_kernel_symbol_exact("kallsyms_on_each_symbol");
+    kallsyms_on_each_symbol_fn = find_kernel_symbol_exact("kallsyms_on_each_symbol");
     if (!kallsyms_on_each_symbol_fn) {
         pr_warn("kallsyms_on_each_symbol not found!\n");
     }
 #endif
 #if HAVE_ON_EACH_MATCH_SYMBOL
-    kallsyms_on_each_match_symbol_fn =
-        (typeof(kallsyms_on_each_match_symbol_fn))find_kernel_symbol_exact("kallsyms_on_each_match_symbol");
+    kallsyms_on_each_match_symbol_fn = find_kernel_symbol_exact("kallsyms_on_each_match_symbol");
     if (!kallsyms_on_each_match_symbol_fn) {
         pr_warn("kallsyms_on_each_match_symbol not found!\n");
     }

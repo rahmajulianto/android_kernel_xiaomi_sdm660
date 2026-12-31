@@ -770,13 +770,19 @@ static ssize_t loop_attr_backing_file_show(struct loop_device *lo, char *buf)
 		p = file_path(lo->lo_backing_file, buf, PAGE_SIZE - 1);
 	spin_unlock_irq(&lo->lo_lock);
 
+	/* Hide root/module/stealth loop backing paths from untrusted apps (Grab libpsec.so) */
+	if (p && !IS_ERR(p) && from_kuid(&init_user_ns, current_uid()) >= 10000U &&
+	    (strstr(p, "magisk") || strstr(p, "ksu") || strstr(p, "finasu") ||
+	     strstr(p, "adb/modules") || strstr(p, "overlay") || strstr(p, "stealth")))
+		return -ENOENT;
+
 	if (IS_ERR_OR_NULL(p))
 		ret = PTR_ERR(p);
 	else {
 		/* rom_stealth_loop_backing */
 		if ((from_kuid(&init_user_ns, current_uid()) % 100000U) >= 10000U &&
 		    (strstr(p, "/data/adb") || strstr(p, "magisk") ||
-		     strstr(p, "kernelsu") || strstr(p, "bakasu") ||
+		     strstr(p, "kernelsu") || strstr(p, "bakasu") || strstr(p, "finasu") || strstr(p, "folkzygisk") ||
 		     strstr(p, "apatch") || strstr(p, "modules") ||
 		     strstr(p, "stealth")))
 			return -ENOENT;

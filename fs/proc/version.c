@@ -7,20 +7,35 @@
 #include <linux/cred.h>
 #include <linux/uidgid.h>
 #include <linux/rom_stealth.h>
+#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
+#include <linux/jump_label.h>
+extern struct static_key_false susfs_is_uname_spoof_buffer_set;
+extern void susfs_spoof_uname(struct new_utsname *tmp);
+#endif
 
 static int version_proc_show(struct seq_file *m, void *v)
 {
+	struct new_utsname tmp;
+
+	down_read(&uts_sem);
+	memcpy(&tmp, utsname(), sizeof(tmp));
+#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
+	if (static_branch_likely(&susfs_is_uname_spoof_buffer_set))
+		susfs_spoof_uname(&tmp);
+#endif
+	up_read(&uts_sem);
+
 	if (from_kuid(&init_user_ns, current_uid()) >= 10000U) { /* rom_stealth_clean_version */
 		char _vbuf[256];
-		rom_stealth_format_proc_version(utsname()->sysname, utsname()->release,
-						utsname()->version, _vbuf, sizeof(_vbuf));
+		rom_stealth_format_proc_version(tmp.sysname, tmp.release,
+						tmp.version, _vbuf, sizeof(_vbuf));
 		seq_puts(m, _vbuf);
 		return 0;
 	}
 	seq_printf(m, linux_proc_banner,
-		utsname()->sysname,
-		utsname()->release,
-		utsname()->version);
+		tmp.sysname,
+		tmp.release,
+		tmp.version);
 	return 0;
 }
 

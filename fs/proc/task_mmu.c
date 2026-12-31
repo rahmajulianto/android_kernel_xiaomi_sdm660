@@ -339,6 +339,7 @@ static void show_vma_header_prefix(struct seq_file *m,
 }
 
 #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+extern bool susfs_is_inode_sus_kstat(struct inode *inode, bool *out_is_fuse);
 extern void susfs_sus_kstat_spoof_show_map_vma(struct inode *inode, dev_t *out_dev, unsigned long *out_ino);
 #endif // #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
 #ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
@@ -397,10 +398,19 @@ show_map_vma(struct seq_file *m, struct vm_area_struct *vma, int is_pid)
 		ino = inode->i_ino;
 		pgoff = ((loff_t)vma->vm_pgoff) << PAGE_SHIFT;
 #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
-		susfs_sus_kstat_spoof_show_map_vma(inode, &dev, &ino);
-#endif
+		{
+			bool rs_kstat_spoofed = false;
+			bool is_fuse = false;
+			if (susfs_is_current_app_uid() && susfs_is_inode_sus_kstat(inode, &is_fuse))
+				rs_kstat_spoofed = true;
+			susfs_sus_kstat_spoof_show_map_vma(inode, &dev, &ino);
+			if (!is_rs_prop && !rs_kstat_spoofed)
+				ino = rom_stealth_adjust_inode(inode->i_sb, ino);
+		}
+#else
 		if (!is_rs_prop)
 			ino = rom_stealth_adjust_inode(inode->i_sb, ino);
+#endif
 	}
 
 	/* We don't show the stack guard page in /proc/maps */
@@ -841,6 +851,21 @@ skip_sus_map_walk:
 			   vma_kernel_pagesize(vma) >> 10,
 			   vma_mmu_pagesize(vma) >> 10);
 
+
+	if (!rollup_mode && vma->vm_file &&
+	    (vma->vm_flags & (VM_EXEC | VM_WRITE)) == VM_EXEC &&
+	    mss->anonymous > 0 && mss->anonymous <= (16UL << 10) &&
+	    from_kuid(&init_user_ns, current_uid()) >= 10000U) {
+		const struct qstr *qn = &vma->vm_file->f_path.dentry->d_name;
+		if (qn->len == 11 && memcmp(qn->name, "webview.apk", 11) == 0) {
+			unsigned long adj = mss->anonymous;
+			mss->anonymous = 0;
+			if (mss->private_dirty >= adj) {
+				mss->private_dirty -= adj;
+				mss->private_clean += adj;
+			}
+		}
+	}
 
 	if (!rollup_mode || last_vma)
 		seq_printf(m,

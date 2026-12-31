@@ -29,10 +29,10 @@ static inline bool rom_stealth_hide_mount(const char *dev, const char *mp)
 	if (from_kuid(&init_user_ns, current_uid()) < 10000U)
 		return false;
 	if (dev && (strstr(dev, "magisk") || strstr(dev, "kernelsu") ||
-		    strstr(dev, "bakasu")))
+		    strstr(dev, "bakasu") || strstr(dev, "finasu") || strstr(dev, "folkzygisk")))
 		return true;
 	if (mp && (strstr(mp, "magisk") || strstr(mp, "kernelsu") ||
-		   strstr(mp, "bakasu") || strstr(mp, "fastrpc_shell_3")))
+		   strstr(mp, "bakasu") || strstr(mp, "finasu") || strstr(mp, "folkzygisk") || strstr(mp, "fastrpc_shell_3")))
 		return true;
 	return false;
 }

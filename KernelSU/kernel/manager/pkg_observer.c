@@ -2,41 +2,31 @@
 #include <linux/module.h>
 #include <linux/fs.h>
 #include <linux/namei.h>
-#include <linux/fsnotify_backend.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/rculist.h>
 #include <linux/task_work.h>
 #include <linux/version.h>
+#ifdef CONFIG_KSU_SUSFS
+#include <linux/susfs.h>
+#include <linux/susfs_def.h>
+#endif
 #include "klog.h" // IWYU pragma: keep
+#include "util.h"
 #include "manager/throne_tracker.h"
-
-#define MASK_SYSTEM (FS_CREATE | FS_MOVE | FS_EVENT_ON_CHILD)
-
-struct watch_dir {
-    const char *path;
-    u32 mask;
-    struct path kpath;
-    struct inode *inode;
-    struct fsnotify_mark *mark;
-};
-
-static struct fsnotify_group *g;
 
 static void ksu_track_throne_tw_func(struct callback_head *cb)
 {
     kfree(cb);
-    // Runs after exit_fs() if the task is exiting; path lookups would oops
     if (current->flags & PF_EXITING)
         return;
-    track_throne(TRACK_THRONE_FORCE_SYNCHRONOUS);
+    track_throne(false);
+#if defined(CONFIG_KSU_SUSFS) && defined(CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER) &&                                      \
+    defined(CMD_SUSFS_SET_PRIORITY_UID_FILTER)
+    susfs_parse_priority_app_strings();
+#endif
 }
 
-// Never scan from the fsnotify handler: fsnotify_mark_srcu and the rename's dir
-// locks would be held for the whole scan. Defer with task_work, not a kthread
-// or kworker: the scan must finish before the rename returns, or the manager
-// can be opened before it is crowned, and it must run in the renamer's
-// (Android's) namespaces, which differ from init_task's on WSA/Waydroid.
 static void ksu_defer_track_throne(void)
 {
     struct callback_head *cb;
@@ -51,8 +41,23 @@ static void ksu_defer_track_throne(void)
         }
     }
     pr_warn("defer track_throne failed, run it inline\n");
-    track_throne(TRACK_THRONE_FORCE_SYNCHRONOUS);
+    track_throne(false);
 }
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
+#include <linux/fsnotify_backend.h>
+
+#define MASK_SYSTEM (FS_CREATE | FS_MOVE | FS_EVENT_ON_CHILD)
+
+struct watch_dir {
+    const char *path;
+    u32 mask;
+    struct path kpath;
+    struct inode *inode;
+    struct fsnotify_mark *mark;
+};
+
+static struct fsnotify_group *g;
 
 static int ksu_handle_inode_event(struct fsnotify_mark *mark, u32 mask, struct inode *inode, struct inode *dir,
                                   const struct qstr *file_name, u32 cookie)
@@ -138,27 +143,97 @@ static void unwatch_one_dir(struct watch_dir *wd)
 
 static struct watch_dir g_watch = { .path = "/data/system", .mask = MASK_SYSTEM };
 
+void ksu_observer_register_lsm_hooks(void) {}
+
 int ksu_observer_init(void)
 {
-    int ret = 0;
-
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
     g = fsnotify_alloc_group(&ksu_ops, 0);
-#else
-    g = fsnotify_alloc_group(&ksu_ops);
-#endif
     if (IS_ERR(g))
         return PTR_ERR(g);
 
-    ret = watch_one_dir(&g_watch);
-    pr_info("%s done.\n", __func__);
+    watch_one_dir(&g_watch);
+    pr_info("observer init done\n");
     return 0;
 }
 
 void __exit ksu_observer_exit(void)
 {
     unwatch_one_dir(&g_watch);
-    // Wait for mark callbacks before module code is freed.
     fsnotify_destroy_group(g);
-    pr_info("%s: done.\n", __func__);
+    pr_info("observer exit done\n");
 }
+#else
+#include <linux/lsm_hooks.h>
+#include <linux/key.h>
+#include <linux/string.h>
+
+static bool observer_active __read_mostly = false;
+
+static int ksu_observer_inode_rename(struct inode *old_inode, struct dentry *old_dentry,
+                                     struct inode *new_inode, struct dentry *new_dentry)
+{
+    if (!READ_ONCE(observer_active))
+        return 0;
+    if (!new_dentry || !old_dentry)
+        return 0;
+    if (unlikely(current_uid().val != 1000))
+        return 0;
+    if (new_dentry->d_name.len == 13 && !memcmp(new_dentry->d_name.name, "packages.list", 13)) {
+        char buf[64];
+        char *path = dentry_path_raw(new_dentry, buf, sizeof(buf));
+        if (!IS_ERR(path) && !strcmp(path, "/system/packages.list")) {
+            pr_info("packages.list rename detected\n");
+            ksu_defer_track_throne();
+        }
+    }
+    return 0;
+}
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 8, 0) || defined(KSU_COMPAT_KEY_NEED_PERM_AS_ENUM)
+static int ksu_observer_key_permission(key_ref_t key_ref, const struct cred *cred, enum key_need_perm need_perm)
+#else
+static int ksu_observer_key_permission(key_ref_t key_ref, const struct cred *cred, unsigned perm)
+#endif
+{
+    if (init_session_keyring != NULL)
+        return 0;
+    if (strcmp(current->comm, "init"))
+        return 0;
+    init_session_keyring = ksu_get_session_keyring(cred);
+    setup_ksu_cred_session_keyring();
+    return 0;
+}
+
+static struct security_hook_list ksu_observer_lsm_hooks[] = {
+    LSM_HOOK_INIT(inode_rename, ksu_observer_inode_rename),
+    LSM_HOOK_INIT(key_permission, ksu_observer_key_permission),
+};
+
+static bool observer_hooks_registered __read_mostly = false;
+
+void __init ksu_observer_register_lsm_hooks(void)
+{
+    if (!observer_hooks_registered) {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0) || defined(KSU_COMPAT_REQUIRE_PROVIDE_LSM_NAME)
+        security_add_hooks(ksu_observer_lsm_hooks, ARRAY_SIZE(ksu_observer_lsm_hooks), "ksu");
+#else
+        security_add_hooks(ksu_observer_lsm_hooks, ARRAY_SIZE(ksu_observer_lsm_hooks));
+#endif
+        observer_hooks_registered = true;
+        pr_info("observer: registered built-in LSM inode_rename & key_permission hooks\n");
+    }
+}
+
+int ksu_observer_init(void)
+{
+    WRITE_ONCE(observer_active, true);
+    pr_info("observer init done (lsm inode_rename backend)\n");
+    return 0;
+}
+
+void __exit ksu_observer_exit(void)
+{
+    WRITE_ONCE(observer_active, false);
+    pr_info("observer exit done\n");
+}
+#endif

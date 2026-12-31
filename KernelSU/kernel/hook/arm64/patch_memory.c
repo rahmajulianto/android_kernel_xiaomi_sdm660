@@ -59,7 +59,7 @@ __weak void __flush_icache_range(unsigned long start, unsigned long end)
 // init_mm page tables. Returns the physical address on success, or writes
 // a non-zero error to *err. Callers must check *err before using the result,
 // since physical address 0 is a valid address.
-phys_addr_t phys_from_virt(unsigned long addr, int *err)
+unsigned long phys_from_virt(unsigned long addr, int *err)
 {
     struct mm_struct *mm = &init_mm;
     pgd_t *pgd;

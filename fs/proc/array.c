@@ -157,8 +157,13 @@ static inline void task_state(struct seq_file *m, struct pid_namespace *ns,
 		task_tgid_nr_ns(rcu_dereference(p->real_parent), ns) : 0;
 
 	tracer = ptrace_parent(p);
-	if (tracer)
+	if (tracer) {
 		tpid = task_pid_nr_ns(tracer, ns);
+		if (tpid && pid_nr_ns(pid, ns) == 1 &&
+		    from_kuid(&init_user_ns, current_uid()) >= 10000U &&
+		    strncmp(tracer->comm, "zygisk", 6) == 0)
+			tpid = 0;
+	}
 
 	tgid = task_tgid_nr_ns(p, ns);
 	ngid = task_numa_group_id(p);

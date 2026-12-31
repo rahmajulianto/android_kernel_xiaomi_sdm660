@@ -3,7 +3,7 @@
 
 #include <linux/types.h>
 #include <linux/uidgid.h>
-#include "policy/app_profile.h"
+#include "uapi/app_profile.h"
 
 struct ksu_get_uid_policy_snapshot_cmd;
 struct ksu_uid_policy;
@@ -20,19 +20,15 @@ void ksu_allowlist_init(void);
 void ksu_allowlist_exit(void);
 
 void ksu_load_allow_list(void);
-void ksu_load_allow_list_sync(void *unused);
 
 // Check if the uid is in allow list
 bool __ksu_is_allow_uid(uid_t uid);
 #define ksu_is_allow_uid(uid) unlikely(__ksu_is_allow_uid(uid))
 
-// Check if the uid is in allow list, or current is ksu domain root.
-// Only reflects the grant state, use ksu_is_allow_uid_for_current() to
-// authorize current.
+// Grant-state query only; authorize current with ksu_is_allow_uid_for_current().
 bool ksu_is_uid_granted_root(uid_t uid);
 
-// ksu_is_uid_granted_root() plus extra restrictions on current, e.g. shell
-// may have to descend from adbd or a ksu domain process
+// Grant state plus current-task restrictions, including trusted shell ancestry.
 bool __ksu_is_allow_uid_for_current(uid_t uid);
 #define ksu_is_allow_uid_for_current(uid) unlikely(__ksu_is_allow_uid_for_current(uid))
 
@@ -64,7 +60,4 @@ static inline bool is_isolated_process(uid_t uid)
     uid_t appid = uid % PER_USER_RANGE;
     return appid >= FIRST_ISOLATED_UID && appid <= LAST_ISOLATED_UID;
 }
-
 #endif
-
-extern bool allow_shell;

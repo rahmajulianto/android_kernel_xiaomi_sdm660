@@ -14,18 +14,6 @@
 sys_call_ptr_t *ksu_syscall_table = NULL;
 int ksu_dispatcher_nr = -1;
 
-long ksu_call_syscall(int nr, const struct pt_regs *regs)
-{
-#ifdef CONFIG_COMPAT
-    if (unlikely(in_compat_syscall())) {
-        pr_err("compat but hooked! Please report this as a issue");
-        return -EOPNOTSUPP;
-    }
-#endif
-
-    return ksu_syscall_table[nr](regs);
-}
-
 #ifndef __NR_syscalls
 #define __NR_syscalls (__NR_syscall_max + 1)
 #endif
@@ -161,6 +149,8 @@ static int ksu_find_ni_syscall_slots(int *out_slots, int max_slots)
 // otherwise it's a spurious call — return -ENOSYS.
 static long __nocfi ksu_syscall_dispatcher(const struct pt_regs *regs)
 {
+    long ret = -ENOSYS;
+
     if (regs->orig_ax != ksu_dispatcher_nr)
         return -ENOSYS;
 
@@ -177,10 +167,10 @@ static long __nocfi ksu_syscall_dispatcher(const struct pt_regs *regs)
     if (likely(orig_nr >= 0 && orig_nr < __NR_syscalls)) {
         ksu_syscall_hook_fn fn = READ_ONCE(syscall_hooks[orig_nr]);
         if (likely(fn))
-            return fn(orig_nr, regs);
+            ret = fn(orig_nr, regs);
     }
 
-    return -ENOSYS;
+    return ret;
 }
 
 // Register a handler into the dispatcher's routing table.
@@ -311,7 +301,7 @@ static void patch_abs_jump(const char *sym, void **patch_addr, void *target, cha
     }
 }
 
-void __init __nocfi ksu_syscall_hook_init(void)
+int __init __nocfi ksu_syscall_hook_init(void)
 {
     int ni_slot;
 
@@ -321,7 +311,7 @@ void __init __nocfi ksu_syscall_hook_init(void)
     pr_info("sys_call_table=0x%lx\n", (unsigned long)ksu_syscall_table);
 
     if (!ksu_syscall_table)
-        return;
+        return -ENOENT;
 
 #ifdef CONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER
     patch_abs_jump("x64_sys_call", &x64_sys_call_patch_addr, my_x64_sys_call, x64_sys_call_patch_orig_insn);
@@ -329,10 +319,8 @@ void __init __nocfi ksu_syscall_hook_init(void)
     // Before 5.16 always patch do_syscall_64 as well: such a kernel may have
     // x64_sys_call backported without fb13b11d.
     if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 16, 0) || !x64_sys_call_patch_addr) {
-        syscall_enter_from_user_mode_fn =
-            (typeof(syscall_enter_from_user_mode_fn))find_kernel_symbol_exact("syscall_enter_from_user_mode");
-        syscall_exit_to_user_mode_fn =
-            (typeof(syscall_exit_to_user_mode_fn))find_kernel_symbol_exact("syscall_exit_to_user_mode");
+        syscall_enter_from_user_mode_fn = find_kernel_symbol_exact("syscall_enter_from_user_mode");
+        syscall_exit_to_user_mode_fn = find_kernel_symbol_exact("syscall_exit_to_user_mode");
         pr_info("syscall_enter_from_user_mode: 0x%lx, syscall_exit_to_user_mode: 0x%lx\n",
                 (unsigned long)syscall_enter_from_user_mode_fn, (unsigned long)syscall_exit_to_user_mode_fn);
         if (syscall_enter_from_user_mode_fn && syscall_exit_to_user_mode_fn) {
@@ -345,12 +333,13 @@ void __init __nocfi ksu_syscall_hook_init(void)
     // Find one ni_syscall slot for the dispatcher
     if (ksu_find_ni_syscall_slots(&ni_slot, 1) < 1) {
         pr_err("failed to find ni_syscall slot for dispatcher\n");
-        return;
+        return -ENOENT;
     }
 
     ksu_dispatcher_nr = ni_slot;
     ksu_syscall_table_hook(ksu_dispatcher_nr, (sys_call_ptr_t)ksu_syscall_dispatcher, NULL);
     pr_info("dispatcher installed at slot %d\n", ksu_dispatcher_nr);
+    return 0;
 }
 
 void __exit ksu_syscall_hook_exit(void)
@@ -406,49 +395,5 @@ clear_state:
 
     pr_info("all syscall hooks restored\n");
 }
-
-// stub here
-// because i think no usecase
-// (no device with x64 kernel and x32 userspace)
-#ifdef CONFIG_COMPAT
-// --- Dispatcher-based hook API (register/unregister) ---
-// Register a handler into the dispatcher's routing table for syscall @nr.
-// When a marked process invokes syscall @nr, the sys_enter tracepoint redirects
-// it to the unified dispatcher, which looks up @fn by @nr and calls it.
-// Does NOT modify the syscall table itself — the dispatcher slot is shared.
-// Returns 0 on success, -EEXIST if already registered, -EINVAL if nr invalid.
-int ksu_register_compat_syscall_hook(int nr, ksu_syscall_hook_fn fn)
-{
-    return -EOPNOTSUPP;
-}
-
-// Remove a handler from the dispatcher's routing table for syscall @nr.
-// The syscall table is not touched — only the dispatcher stops routing @nr.
-void ksu_unregister_compat_syscall_hook(int nr)
-{
-    // do nothing
-}
-
-// Check if a handler is registered in the dispatcher for syscall @nr.
-bool ksu_has_compat_syscall_hook(int nr)
-{
-    return false;
-}
-
-// --- Direct syscall table patching API (hook/unhook) ---
-// Directly overwrite syscall_table[@nr] with @fn using fixmap + stop_machine.
-// Saves the original handler to *@old (if non-NULL) and records the entry
-// for restoration at module exit. Use this for boot-time hooks that replace
-// a real syscall entry (e.g. ksud hooking __NR_execve/__NR_read/__NR_fstat).
-void ksu_compat_syscall_table_hook(int nr, syscall_fn_t fn, syscall_fn_t *old)
-{
-    // do nothing
-}
-
-void ksu_compat_syscall_table_unhook(int nr)
-{
-    // do nothing
-}
-#endif
 
 #endif /* __x86_64__ */

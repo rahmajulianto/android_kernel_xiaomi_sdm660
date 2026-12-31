@@ -52,6 +52,7 @@ void apply_kernelsu_rules(void);
 int handle_sepolicy(void __user *user_data, u64 data_len);
 
 void setup_ksu_cred_selinux(void);
+#define setup_ksu_cred setup_ksu_cred_selinux
 
 bool ksu_is_sid_equal(const struct cred *cred, u32 sid2);
 void ksu_set_zygote_sid(void);
@@ -64,6 +65,16 @@ void susfs_set_ksu_sid(void);
 bool susfs_is_current_ksu_domain(void);
 void susfs_set_init_sid(void);
 bool susfs_is_current_init_domain(void);
+extern u32 susfs_ksu_sid;
+extern u32 susfs_init_sid;
+extern u32 susfs_zygote_sid;
+extern u32 susfs_zygote_next_sid;
+extern u32 susfs_priv_app_sid;
+bool susfs_is_sid_equal(const struct cred *cred, u32 sid2);
+void susfs_set_batch_sid(void);
+bool susfs_is_current_zygote_next_domain(void);
+bool susfs_is_current_priv_app_domain(void);
+
 void susfs_set_priv_app_sid(void);
 #endif // #ifdef CONFIG_KSU_SUSFS
 

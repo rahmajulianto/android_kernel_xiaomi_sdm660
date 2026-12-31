@@ -19,6 +19,7 @@ bool rom_stealth_is_hide_applist_current(void);
 bool rom_stealth_is_strict_applist_current(void);
 bool rom_stealth_is_iso_storage_current(void);
 bool rom_stealth_is_hidden_pkg_appid(u32 appid);
+bool rom_stealth_is_uid_hidden_for_current(u32 target_appid);
 bool rom_stealth_is_hidden_app_inode(struct inode *inode);
 bool rom_stealth_is_hidden_dirent(struct file *dir_file, const char *name, int namlen);
 bool rom_stealth_is_hidden_map_file(struct file *file);

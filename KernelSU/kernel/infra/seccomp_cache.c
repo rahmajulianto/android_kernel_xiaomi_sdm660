@@ -1,7 +1,8 @@
 #include <linux/version.h>
-
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
+#include <linux/version.h>
 #include <linux/fs.h>
+#include <linux/nsproxy.h>
 #include <linux/sched/task.h>
 #include <linux/uaccess.h>
 #include <linux/filter.h>
@@ -64,4 +65,9 @@ void ksu_seccomp_allow_cache(struct seccomp_filter *filter, int nr)
     }
 #endif
 }
+
+#else
+#include "infra/seccomp_cache.h"
+void ksu_seccomp_clear_cache(struct seccomp_filter *filter, int nr) {}
+void ksu_seccomp_allow_cache(struct seccomp_filter *filter, int nr) {}
 #endif

@@ -16,18 +16,6 @@
 syscall_fn_t *ksu_syscall_table = NULL;
 int ksu_dispatcher_nr = -1;
 
-long ksu_call_syscall(int nr, const struct pt_regs *regs)
-{
-#ifdef CONFIG_COMPAT
-    if (unlikely(is_compat_task())) {
-        pr_err("compat but hooked! Please report this as a issue");
-        return -EOPNOTSUPP;
-    }
-#endif
-
-    return ksu_syscall_table[nr](regs);
-}
-
 // Hook registration table: read with READ_ONCE from tracepoint/dispatcher
 // context, written with WRITE_ONCE from init/exit context.
 static ksu_syscall_hook_fn syscall_hooks[__NR_syscalls];
@@ -159,6 +147,8 @@ static int __init ksu_find_ni_syscall_slots(int *out_slots, int max_slots)
  */
 static long __nocfi ksu_syscall_dispatcher(const struct pt_regs *regs)
 {
+    long ret = -ENOSYS;
+
     /* Restore the trap state before the real handler (and signal restart)
      * sees it. Do not use a user argument register as scratch storage.
      */
@@ -169,11 +159,13 @@ static long __nocfi ksu_syscall_dispatcher(const struct pt_regs *regs)
     if (likely(orig_nr >= 0 && orig_nr < __NR_syscalls)) {
         ksu_syscall_hook_fn fn = READ_ONCE(syscall_hooks[orig_nr]);
         if (likely(fn))
-            return fn(orig_nr, regs);
+            ret = fn(orig_nr, regs);
+        else
+            ret = ksu_syscall_table[orig_nr](regs);
     }
 
     /* A hook may have been removed after sys_enter selected this dispatcher. */
-    return ksu_syscall_table[orig_nr](regs);
+    return ret;
 }
 
 // Register a handler into the dispatcher's routing table.
@@ -208,7 +200,7 @@ bool ksu_has_syscall_hook(int nr)
     return READ_ONCE(syscall_hooks[nr]) != NULL;
 }
 
-void __init ksu_syscall_hook_init(void)
+int __init ksu_syscall_hook_init(void)
 {
     int ni_slot;
 
@@ -218,17 +210,18 @@ void __init ksu_syscall_hook_init(void)
     pr_info("sys_call_table=0x%lx", (unsigned long)ksu_syscall_table);
 
     if (!ksu_syscall_table)
-        return;
+        return -ENOENT;
 
     // Find one ni_syscall slot for the dispatcher
     if (ksu_find_ni_syscall_slots(&ni_slot, 1) < 1) {
         pr_err("failed to find ni_syscall slot for dispatcher\n");
-        return;
+        return -ENOENT;
     }
 
     ksu_dispatcher_nr = ni_slot;
     ksu_syscall_table_hook(ksu_dispatcher_nr, ksu_syscall_dispatcher, NULL);
     pr_info("dispatcher installed at slot %d\n", ksu_dispatcher_nr);
+    return 0;
 }
 
 void __exit ksu_syscall_hook_exit(void)
@@ -263,49 +256,5 @@ clear_state:
 
     pr_info("all syscall hooks restored\n");
 }
-
-// stub here
-// because i think no usecase
-// ndk even no risc32 target
-#ifdef CONFIG_COMPAT
-// --- Dispatcher-based hook API (register/unregister) ---
-// Register a handler into the dispatcher's routing table for syscall @nr.
-// When a marked process invokes syscall @nr, the sys_enter tracepoint redirects
-// it to the unified dispatcher, which looks up @fn by @nr and calls it.
-// Does NOT modify the syscall table itself — the dispatcher slot is shared.
-// Returns 0 on success, -EEXIST if already registered, -EINVAL if nr invalid.
-int ksu_register_compat_syscall_hook(int nr, ksu_syscall_hook_fn fn)
-{
-    return -EOPNOTSUPP;
-}
-
-// Remove a handler from the dispatcher's routing table for syscall @nr.
-// The syscall table is not touched — only the dispatcher stops routing @nr.
-void ksu_unregister_compat_syscall_hook(int nr)
-{
-    // do nothing
-}
-
-// Check if a handler is registered in the dispatcher for syscall @nr.
-bool ksu_has_compat_syscall_hook(int nr)
-{
-    return false;
-}
-
-// --- Direct syscall table patching API (hook/unhook) ---
-// Directly overwrite syscall_table[@nr] with @fn using fixmap + stop_machine.
-// Saves the original handler to *@old (if non-NULL) and records the entry
-// for restoration at module exit. Use this for boot-time hooks that replace
-// a real syscall entry (e.g. ksud hooking __NR_execve/__NR_read/__NR_fstat).
-void ksu_compat_syscall_table_hook(int nr, syscall_fn_t fn, syscall_fn_t *old)
-{
-    // do nothing
-}
-
-void ksu_compat_syscall_table_unhook(int nr)
-{
-    // do nothing
-}
-#endif
 
 #endif /* __riscv */
