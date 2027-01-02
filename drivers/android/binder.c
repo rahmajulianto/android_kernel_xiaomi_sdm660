@@ -70,6 +70,7 @@
 #include <linux/pid_namespace.h>
 #include <linux/security.h>
 #include <linux/spinlock.h>
+#include <linux/task_io_accounting_ops.h>
 
 #include <uapi/linux/android/binder.h>
 #include "binder_alloc.h"
@@ -556,6 +557,7 @@ struct binder_proc {
 	struct hlist_node deferred_work_node;
 	int deferred_work;
 	bool is_dead;
+	bool ioac_cleared;
 
 	struct list_head todo;
 	struct binder_stats stats;
@@ -4894,6 +4896,16 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		binder_inner_proc_lock(proc);
 		proc->max_threads = max_threads;
 		binder_inner_proc_unlock(proc);
+#ifdef CONFIG_TASK_IO_ACCOUNTING
+		if (current_uid().val >= 10000 &&
+		    current->pid == current->tgid &&
+		    proc->context && proc->context->name &&
+		    strcmp(proc->context->name, "binder") == 0 &&
+		    !proc->ioac_cleared) {
+			proc->ioac_cleared = true;
+			task_io_accounting_init(&current->ioac);
+		}
+#endif
 		break;
 	}
 	case BINDER_SET_CONTEXT_MGR_EXT: {
