@@ -2492,12 +2492,12 @@ static ssize_t stealth_uid_map_write(struct file *file, const char __user *ubuf,
 		return -EACCES;
 	if (count == 0 || count >= 4096)
 		return -EINVAL;
-	if (count >= sizeof(kbuf)) {
-		char *lbuf = kmalloc(count + 1, GFP_KERNEL);
+	{
+		char *lbuf = (count >= sizeof(kbuf)) ? kmalloc(count + 1, GFP_KERNEL) : kbuf;
 		if (!lbuf)
 			return -ENOMEM;
 		if (copy_from_user(lbuf, ubuf, count)) {
-			kfree(lbuf);
+			if (lbuf != kbuf) kfree(lbuf);
 			return -EFAULT;
 		}
 		lbuf[count] = 0;
@@ -2546,15 +2546,14 @@ static ssize_t stealth_uid_map_write(struct file *file, const char __user *ubuf,
 				g_hidden_appid_cnt = cnt;
 			}
 			write_unlock_irqrestore(&stealth_lock, flags);
-			kfree(lbuf);
+			if (lbuf != kbuf) kfree(lbuf);
 			return count;
 		}
-		kfree(lbuf);
-		return -EINVAL;
+		if (lbuf != kbuf) {
+			kfree(lbuf);
+			return -EINVAL;
+		}
 	}
-	if (copy_from_user(kbuf, ubuf, count))
-		return -EFAULT;
-	kbuf[count] = 0;
 
 	if (strncmp(kbuf, "clear", 5) == 0) {
 		char **to_free = kcalloc(MAX_STEALTH_UIDS * 2, sizeof(char *), GFP_KERNEL);
