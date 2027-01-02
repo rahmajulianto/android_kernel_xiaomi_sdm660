@@ -166,6 +166,10 @@ endif
 endif
 
 KSU_UAPI_INC := $(objtree)/usr/include
+ifeq ($(wildcard $(KSU_UAPI_INC)/linux/unistd.h),)
+$(info -- KernelSU: installing kernel UAPI headers to $(abspath $(objtree))/usr/include)
+$(shell $(MAKE) -s -C $(srctree) O=$(abspath $(objtree)) ARCH=$(ARCH) INSTALL_HDR_PATH=$(abspath $(objtree))/usr headers_install >/dev/null 2>&1)
+endif
 ifneq ($(wildcard $(KSU_UAPI_INC)/linux/unistd.h),)
 kernelsu-objs += preinit/preinit.o
 kernelsu-objs += preinit/blob.o
